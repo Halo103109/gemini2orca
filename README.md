@@ -85,7 +85,17 @@ gemini2orca/
 - **Orca 客户端**：已安装 Orca Desktop，并登录、配对好远程环境
 - **GitHub CLI（可选）**：如果希望自动创建和关闭 GitHub Issue，安装 `gh` 并运行一次 `gh auth login`；如果不需要 Issue 看板，派单时加上 `-NoIssue` 即可
 
-### 第一步：安装插件
+### 方式一：让 AI 自动安装（推荐）
+
+在 Antigravity 中打开你的项目目录，直接复制下面这段话发给它即可：
+
+```text
+请帮我按 https://github.com/Halo103109/gemini2orca 的说明安装 gemini2orca 插件到 Antigravity 全局插件目录，装完后确认插件已被识别，并运行 doctor 检查当前项目的远程 Orca 环境与登录态。
+```
+
+### 方式二：手动安装
+
+#### 1. 安装插件
 
 任选一种方式装到 Antigravity 的全局插件目录（装完会自动加载，不需要重启，可在左侧 **Customizations → Installed** 页面查看或开关）：
 
@@ -100,7 +110,7 @@ gemini2orca/
 
 > 后续想更新插件，直接到该目录跑一次 `git pull` 就行。
 
-### 第二步：关联镜像远端（首次）
+#### 2. 关联镜像远端（首次）
 
 在你的本地项目里，配好外部脱敏镜像远端（默认叫 `github`，也可以是其他指向 `github.com` 的远端名）：
 
@@ -114,7 +124,7 @@ git remote add github https://github.com/<owner>/<mirror-repo>.git
 & "$env:USERPROFILE\.gemini\config\plugins\gemini2orca\skills\sync-mirror\scripts\sync_mirror.cmd" mark-synced
 ```
 
-### 第三步：运行 `doctor` 检查环境
+#### 3. 运行 `doctor` 检查环境
 
 在项目根目录执行下面这条命令（或者直接在 Antigravity 里让它帮你检查）：
 
@@ -124,7 +134,7 @@ git remote add github https://github.com/<owner>/<mirror-repo>.git
 
 它会列出自动识别到的仓库路径、当前分支、镜像地址、Orca 远程环境与目标仓，以及 `gh` 登录状态，方便一眼确认是否全部就绪。
 
-### 第四步：可选本地配置（按需）
+#### 4. 可选本地配置（按需）
 
 大部分单环境场景不需要手动写配置。如果本机连了多个远程 Orca 环境、想换默认代理，或者想加项目自己的敏感词正则，可以建一个本地 JSON 文件（只填需要改的字段即可）：
 
