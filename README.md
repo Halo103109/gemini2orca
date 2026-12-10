@@ -1,18 +1,27 @@
 # Gemini2Orca
 
-> **Local Antigravity Verifier ↔ Remote Orca Agent 协同开发与实机验收插件**
+> **连接本地 Antigravity 与远程 Orca 的协同开发与实机验收插件**
 
-`Gemini2Orca` 是一个标准化的 [Antigravity](https://antigravity.google) 插件，旨在将**具备真实运行环境的本地开发机（Antigravity Verifier）**与**运行在远程 VPS / 云端的开发代理（Orca Agent）**串联成一条安全、可控、可追溯的端到端交付闭环：
+`Gemini2Orca` 是一个 [Antigravity](https://antigravity.google) 插件，用于衔接本地真实运行环境（Antigravity）与远程云端开发代理（Orca）：由远程代理负责编码和单元测试，在本地真实环境验证通过后再放行合并，同时隔离敏感文件与内网信息。
 
 ```mermaid
-flowchart LR
-  A[本地 Antigravity Verifier<br/>真实服务 / 数据库 / 浏览器] -->|1. 脱敏派单<br/>Feature Branch| B[远程 Orca Agent<br/>隔离 Worktree 编码 + 离线单测]
-  B -->|2. 推送特性分支<br/>状态标为 ~| C[脱敏镜像远端<br/>Sanitized Mirror]
-  C -->|3. 拉取特性分支试跑<br/>不动同步锚点| A
-  A -->|4a. 未通过: 脱敏打回 reply| B
-  A -->|4b. 通过: 放行合入 approve| B
-  B -->|5. 合入基准分支 & 关单 x| C
-  C -->|6. 增量同步 & 锁定锚点| A
+sequenceDiagram
+  autonumber
+  participant Local as 本地 Antigravity（真实运行环境）
+  participant Orca as 远程 Orca（云端开发代理）
+  participant Mirror as 远程代码仓库（脱敏镜像）
+
+  Local->>Orca: 下发脱敏任务（仅在特性分支开发）
+  Orca->>Mirror: 完成编码与单元测试，推送特性分支
+  Mirror-->>Local: 拉取特性分支改动到本地试跑
+  Local->>Local: 本地实机复测（接口 / 数据库 / 浏览器）
+  alt 复测不通过
+    Local->>Orca: 返回脱敏问题详情，在原分支继续修复
+  else 复测通过
+    Local->>Orca: 确认放行，通知合并分支并关闭任务单
+    Orca->>Mirror: 合并至目标分支并清理特性分支
+    Mirror-->>Local: 拉取最新代码，完成本地与远端同步
+  end
 ```
 
 ### 解决什么问题
