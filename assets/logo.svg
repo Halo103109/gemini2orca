@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bgGrad" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#0F766E"/>
+    </linearGradient>
+    <linearGradient id="sparkGrad" x1="24" y1="24" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% empty margin baked in for Antigravity plugin card framing -->
+  <rect x="13" y="13" width="102" height="102" rx="24" fill="url(#bgGrad)"/>
+  <!-- Left Gemini four-point star -->
+  <path d="M42 36 C43.5 47 47 50.5 58 52 C47 53.5 43.5 57 42 68 C40.5 57 37 53.5 26 52 C37 50.5 40.5 47 42 36 Z" fill="url(#sparkGrad)"/>
+  <!-- Bidirectional sync arrows -->
+  <path d="M56 44 L76 44 M71 39 L76 44 L71 49" fill="none" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M72 84 L52 84 M57 79 L52 84 L57 89" fill="none" stroke="#99F6E4" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right Orca dorsal fin & wave badge -->
+  <path d="M84 56 C94 56 101 64 101 75 C101 82 97 88 91 91 L74 91 C71 84 74 71 81 66 C80 61 81 57 84 56 Z" fill="#FFFFFF"/>
+  <circle cx="89" cy="74" r="3.2" fill="#0F172A"/>
+  <!-- Verification checkmark pill at bottom-left -->
+  <circle cx="38" cy="86" r="10" fill="#10B981" stroke="#FFFFFF" stroke-width="2.5"/>
+  <path d="M33.5 86.2 L36.8 89.4 L43 83" fill="none" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
