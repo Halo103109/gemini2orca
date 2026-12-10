@@ -2,7 +2,7 @@
   "name": "gemini2orca",
   "displayName": "Gemini2Orca",
   "version": "0.1.0",
-  "description": "Local Antigravity Verifier to remote Orca collaboration plugin: auto-inherits local Orca/Git/GitHub login state, dispatches sanitized feature-branch tasks, runs local real-environment verification, and safely syncs dual remotes.",
+  "description": "把远程 Orca 写代码与本地 Antigravity 真机测试接在一起，并自动复用本机登录态与脱敏同步双端仓库。启用后打开本地项目，直接用自然语言让 Antigravity 检查环境、向 Orca 派单、拉回特性分支复测或放行合并即可。",
   "repository": "https://github.com/Halo103109/gemini2orca",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
