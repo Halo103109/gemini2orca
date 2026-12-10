@@ -85,7 +85,7 @@ gemini2orca/
 - **Orca 客户端**：已安装 Orca Desktop，并登录、配对好远程环境
 - **GitHub CLI（可选）**：如果希望自动创建和关闭 GitHub Issue，安装 `gh` 并运行一次 `gh auth login`；如果不需要 Issue 看板，派单时加上 `-NoIssue` 即可
 
-### 方式一：让 AI 自动安装（推荐）
+### 方式一：让 AI 帮你安装（推荐）
 
 在 Antigravity 中打开你的项目目录，直接复制下面这段话发给它即可：
 
