@@ -1,6 +1,6 @@
 # Gemini2Orca
 
-**一句话介绍**：`Gemini2Orca` 是一个 [Antigravity](https://antigravity.google) 插件，用来把**远程写代码（Orca）**和**本地真机验证（Antigravity）**接在一起——远程代理负责编码和跑单测，改完后只推特性分支，拉回本地真实环境测通了再合并，同时自动挡住敏感文件和内网信息。
+`Gemini2Orca` 是一个 [Antigravity](https://antigravity.google) 插件，用来把**远程写代码（Orca）**和**本地真机验证（Antigravity）**接在一起——远程代理负责编码和跑单测，改完后只推特性分支，拉回本地真实环境测通了再合并，同时自动挡住敏感文件和内网信息。
 
 ---
 
