@@ -1,8 +1,14 @@
 # Gemini2Orca
 
-> **连接本地 Antigravity 与远程 Orca 的协同开发与实机验收插件**
+**一句话介绍**：`Gemini2Orca` 是一个 [Antigravity](https://antigravity.google) 插件，用来把**远程写代码（Orca）**和**本地真机验证（Antigravity）**接在一起——远程代理负责编码和跑单测，改完后只推特性分支，拉回本地真实环境测通了再合并，同时自动挡住敏感文件和内网信息。
 
-`Gemini2Orca` 是一个 [Antigravity](https://antigravity.google) 插件，用于衔接本地真实运行环境（Antigravity）与远程云端开发代理（Orca）：由远程代理负责编码和单元测试，在本地真实环境验证通过后再放行合并，同时隔离敏感文件与内网信息。
+---
+
+## 为什么做这个插件
+
+把 AI 编程代理放到远程服务器（比如 VPS 上的 Orca）跑任务很方便，但往往会遇到两个现实问题：一是远程环境连不上本地数据库、真实后端服务和浏览器，很多问题单靠离线单元测试测不出来；二是本地仓库里常带有 `.env`、私网配置或私有依赖，不能直接整份推到外部仓库。
+
+`Gemini2Orca` 的思路很简单：分工明确。让远程 Orca 专注改代码、写单测，本地 Antigravity 充当真机验收端，两边通过一个脱敏的远程镜像仓库交换代码：
 
 ```mermaid
 sequenceDiagram
@@ -24,111 +30,106 @@ sequenceDiagram
   end
 ```
 
-### 解决什么问题
-
-在“远程云端编码 + 本地真实环境联调”的混合研发模式中，常见三类痛点：
-
-1. **验证缺位**：远程代理无法访问本地数据库、内网依赖或真实前端页面，仅靠离线单测容易出现“假完成”。
-2. **泄密风险**：直接将内部仓库同步至外部开发镜像或向远程代理粘贴日志，容易意外泄露 `.env`、私网 IP、密钥或内部二进制包。
-3. **接入繁琐**：每个项目重复维护同步脚本、派单提示词与人工记忆规则，跨项目复用和维护成本高。
-
-`Gemini2Orca` 将 **派单协作（`handoff-orca`）**、**实机验收流水线（`verify-live`）** 与 **双端脱敏同步（`sync-mirror`）** 打包为一个零侵入插件，通过**特性分支验收门禁**强制确保每项改动经本地真机复测通过后方可合入主分支。
-
 ---
 
-## 技术实现
+## 它是怎么实现的
 
-### 1. 标准插件结构（零侵入业务仓库）
+由浅入深看，这个插件主要由三层组成：**插件封装**、**自动发现本机环境**，以及**防泄密与同步机制**。
 
-插件遵循 Antigravity 原生插件规范，所有规则、技能与执行脚本均自包含在插件目录内，无需向业务仓库注入忽略脚本或修改全局 `GEMINI.md`：
+### 1. 插件组成
+
+`Gemini2Orca` 按照 Antigravity 原生插件格式组织，直接装在全局插件目录里，不需要往你的代码仓库里额外放脚本或改忽略规则：
 
 ```text
 gemini2orca/
-├── plugin.json                     # 插件清单、图标与快捷提示词声明
-├── assets/logo.svg                 # 插件矢量图标
-├── rules/AGENTS.md                 # 常驻协作门禁规则（随插件启停自动生效）
+├── plugin.json                     # 插件元信息、图标与快捷提示词
+├── assets/logo.svg                 # 插件图标
+├── rules/AGENTS.md                 # 协作约束（启用插件自动生效，停用即撤销）
 └── skills/
-    ├── handoff-orca/               # 远程派单、进度查询、打回与放行闭环
+    ├── handoff-orca/               # 给远程 Orca 派单、查进度、打回或放行
     │   ├── SKILL.md
     │   └── scripts/orca_handoff.{ps1,cmd}
-    ├── verify-live/                # 本地三段式实机验收流水线（离线门禁 → 探活 → 真机复测）
+    ├── verify-live/                # 本地验收流程（单测 → 服务探活 → 页面/接口实测）
     │   └── SKILL.md
-    └── sync-mirror/                # 内部主仓 ↔ 脱敏镜像仓双向增量同步与特性分支试跑
+    └── sync-mirror/                # 本地仓库与外部脱敏镜像的双向增量同步
         ├── SKILL.md
         └── scripts/sync_mirror.{ps1,cmd}
 ```
 
-### 2. 零配置上下文与登录态继承
+### 2. 免配置复用本机登录态
 
-插件不存储、不要求复制任何明文 Token 或账号密码，运行期直接复用本机已就绪的工具链认证会话，并自动探测仓库上下文：
+插件本身不保存任何 Token 或密码，而是直接调用本机已经登录好的工具，并在运行时自动拼出上下文：
 
-- **Orca 客户端继承**：定位本机 Orca CLI（`orca.exe`），调用 `orca environment list --json` 选取已配对的远程环境（单环境自动选定，多环境按最近活跃排序），再调用 `orca repo list --environment <env> --json`，结合镜像仓库 Slug（`owner/repo`）自动匹配远端目标仓。
-- **Git / GitHub 继承**：直接复用本机 Git Credential Manager 与 `gh` CLI 系统密钥环（keyring）；自动解析当前工作区的 `HEAD` 分支与 `git remote -v` 中指向镜像远端的仓库标识。
-- **配置优先级**：支持按需覆写，优先级为 `CLI 参数 > 项目级配置 > 全局级配置 > 自动发现`。
+- **Orca 侧**：通过本机已登录的 Orca CLI（`orca.exe`）执行 `orca environment list --json` 获取远程环境（只有一个环境时直接选用，多个环境默认选最近用过的），再通过 `orca repo list --environment <env> --json` 匹配对应的远程仓库。
+- **Git 与 GitHub 侧**：直接沿用本机的 Git 凭据管理器和 `gh` CLI 登录态；根据当前目录的 `HEAD` 和 `git remote -v` 自动解析出当前分支以及镜像仓库地址（`owner/repo`）。
+- **按需覆盖**：如果本机配了多个远程环境，或者想固定某些参数，可以通过本地 JSON 文件覆盖，优先级为：`命令行参数 > 项目级配置 > 全局配置 > 自动发现`。
 
-### 3. 双层脱敏与隔离同步机制
+### 3. 防泄密与隔离同步
 
-- **文本级脱敏门禁（`Assert-SanitizedText`）**：在 `dispatch`、`reply`、`approve` 发出前强制扫描标题与正文，一旦命中 RFC1918 私网 IP（`10.*` / `172.16-31.*` / `192.168.*`）、私钥块（`BEGIN ... PRIVATE KEY`）、敏感环境变量赋值、私网 Git SSH 地址、`.whl` 包名或用户自定义正则，立即以非零退出码阻断发送。
-- **路径级隔离同步（Isolated Worktree + Anchor）**：
-  - 双向同步通过 `.git/github-sync-state.json` 记录本地与镜像双端锚点；
-  - 推送时在临时隔离 `git worktree` 中仅同步通过白名单过滤的增量文件，提交前对整棵镜像树执行全量路径二次断言，强制阻断 `.env`、`.env.*`（`.env.example` 除外）、`backend/wheels/`、`data/`、`*.whl`、`*.pem`、`*.key` 等敏感路径；
-  - 拉取未合入的远程特性分支（`pull -Branch <branch> -Apply`）采用 3-way 增量补丁试跑，且**绝不移动同步锚点**，验收失败可无痛回滚。
+为了避免把敏感信息带到远程环境或外部镜像，脚本在**文本**和**文件**两个层面分别做了保护：
+
+- **发消息前扫文本**：执行 `dispatch`、`reply`、`approve` 时，会先用正则扫描标题和正文。只要出现私网 IP（`10.*` / `172.16-31.*` / `192.168.*`）、私钥块（`BEGIN ... PRIVATE KEY`）、常见密钥赋值（如 `DATABASE_URL=`、`API_KEY=`）、私网 SSH 地址、`.whl` 包名或自定义关键词，就直接中断发送。
+- **推代码时隔离目录**：
+  - 双端同步状态记录在仓库本地的 `.git/github-sync-state.json` 里；
+  - 往镜像仓推送时，不在当前工作区直接动提交历史，而是临时拉起一个独立的 `git worktree`，只同步过滤后的增量文件，提交前再把整个镜像目录扫一遍，拦截 `.env`、`.env.*`（`.env.example` 除外）、`backend/wheels/`、`data/`、`*.whl`、`*.pem`、`*.key`；
+  - 本地试跑远程未合并的特性分支（`pull -Branch <branch> -Apply`）时，只应用 3-way 增量补丁，**不会改动同步记录**，测完不通过可以直接丢弃还原。
 
 ---
 
 ## 安装与配置
 
-### 前置条件
+### 环境准备
 
-- **操作系统**：Windows 10 / 11（内置 Windows PowerShell 5.1+）
-- **基础工具**：Git（已配置本机凭据）、Python 3（优先复用目标仓库 `.venv`）
-- **Orca 客户端**：已安装 Orca Desktop 并完成至少一个远程环境的登录与配对
-- **GitHub CLI（可选）**：如需自动联动 GitHub Issues 看板，安装 `gh` 并执行一次 `gh auth login`；如不需要 Issue 看板，派单时传入 `-NoIssue` 即可跳过
+- **系统**：Windows 10 / 11（使用系统自带 PowerShell 5.1+）
+- **基础工具**：Git（已能正常拉推代码）、Python 3（会自动优先使用目标项目里的 `.venv`）
+- **Orca 客户端**：已安装 Orca Desktop，并登录、配对好远程环境
+- **GitHub CLI（可选）**：如果希望自动创建和关闭 GitHub Issue，安装 `gh` 并运行一次 `gh auth login`；如果不需要 Issue 看板，派单时加上 `-NoIssue` 即可
 
-### 1. 安装插件
+### 第一步：安装插件
 
-任选其一安装到 Antigravity 全局插件目录（安装后自动加载，无需重启，可在 **Customizations → Installed** 页面查看与启停）：
+任选一种方式装到 Antigravity 的全局插件目录（装完会自动加载，不需要重启，可在左侧 **Customizations → Installed** 页面查看或开关）：
 
-- **方式 A：通过 Antigravity CLI 安装**
+- **使用 Antigravity CLI**
   ```bash
   agy plugin install https://github.com/Halo103109/gemini2orca
   ```
-- **方式 B：通过 Git 直接克隆**
+- **直接使用 Git 克隆**
   ```powershell
   git clone https://github.com/Halo103109/gemini2orca.git "$env:USERPROFILE\.gemini\config\plugins\gemini2orca"
   ```
 
-> 后续升级只需在插件目录执行 `git pull`。
+> 后续想更新插件，直接到该目录跑一次 `git pull` 就行。
 
-### 2. 准备目标业务仓库
+### 第二步：关联镜像远端（首次）
 
-确保目标本地仓库已完成以下基础配置：
+在你的本地项目里，配好外部脱敏镜像远端（默认叫 `github`，也可以是其他指向 `github.com` 的远端名）：
 
-1. 存在内部主远端（通常为 `origin`）与外部脱敏镜像远端（默认名称 `github`，或任意指向 `github.com` 的 remote）：
-   ```powershell
-   git remote add github https://github.com/<owner>/<mirror-repo>.git
-   ```
-2. 首次建立双端基线对齐后，在目标仓库根目录执行一次锚点初始化：
-   ```powershell
-   & "$env:USERPROFILE\.gemini\config\plugins\gemini2orca\skills\sync-mirror\scripts\sync_mirror.cmd" mark-synced
-   ```
+```powershell
+git remote add github https://github.com/<owner>/<mirror-repo>.git
+```
 
-### 3. 运行一键体检（验证登录态与自动发现）
+初次把本地和镜像代码对齐后，在项目根目录跑一次 `mark-synced`，记下初始同步点：
 
-在目标业务仓库根目录执行（或在 Antigravity 对话中直接触发体检提示词）：
+```powershell
+& "$env:USERPROFILE\.gemini\config\plugins\gemini2orca\skills\sync-mirror\scripts\sync_mirror.cmd" mark-synced
+```
+
+### 第三步：运行 `doctor` 检查环境
+
+在项目根目录执行下面这条命令（或者直接在 Antigravity 里让它帮你检查）：
 
 ```powershell
 & "$env:USERPROFILE\.gemini\config\plugins\gemini2orca\skills\handoff-orca\scripts\orca_handoff.cmd" doctor
 ```
 
-体检会输出自动发现的仓库路径、当前基准分支、镜像远端与仓库 Slug、Orca CLI 可用性、远程环境与匹配仓库以及 `gh` 登录状态。
+它会列出自动识别到的仓库路径、当前分支、镜像地址、Orca 远程环境与目标仓，以及 `gh` 登录状态，方便一眼确认是否全部就绪。
 
-### 4. 可选配置覆写
+### 第四步：可选本地配置（按需）
 
-当本机配对了多个远程 Orca 环境、需要固定默认 Agent/标签，或希望为特定项目追加自定义敏感词规则时，可按需创建 JSON 配置文件（所有字段均为可选，未填写项继续走自动发现）：
+大部分单环境场景不需要手动写配置。如果本机连了多个远程 Orca 环境、想换默认代理，或者想加项目自己的敏感词正则，可以建一个本地 JSON 文件（只填需要改的字段即可）：
 
-- **全局默认**：`%USERPROFILE%\.gemini\config\gemini2orca.local.json`
-- **项目级覆写（优先于全局）**：`<项目根目录>\.git\gemini2orca.local.json`
+- **全局配置**：`%USERPROFILE%\.gemini\config\gemini2orca.local.json`
+- **单项目配置（会覆盖全局）**：`<项目根目录>\.git\gemini2orca.local.json`
 
 ```json
 {
@@ -148,28 +149,28 @@ gemini2orca/
 }
 ```
 
-### 5. 在 Antigravity 中使用
+### 日常怎么用
 
-启用插件后，在目标业务工作区中直接用自然语言发出指令即可自动调用对应技能：
+在 Antigravity 打开你的项目后，不需要记脚本参数，直接用自然语言交代就行：
 
-- **环境检查**：「检查本机 `gemini2orca` 联动环境与登录态是否就绪」
-- **脱敏派单**：「将刚才定位到的渲染问题脱敏派单给远程 Orca 开发，走特性分支」
-- **进度跟踪**：「查看当前远程 Orca 任务的执行状态与最新回复」
-- **实机复测与放行**：「拉取远程特性分支到本地真实环境复测，通过后放行合入并完成双端同步」
+- 「检查本机 `gemini2orca` 联动环境与登录态是否就绪」
+- 「把刚才测出来的画布渲染问题脱敏派单给远程 Orca 开发，走特性分支」
+- 「看看 Orca 那边的任务现在做到哪了」
+- 「把远程特性分支拉回本地真机复测，没问题就放行合并，并同步双端」
 
 ---
 
 ## 注意事项
 
-1. **多终端并发分支隔离**  
-   当多名开发者或多台终端同时对接同一外部镜像仓库时，建议各自使用独立的开发基准分支（如 `dev-<name>`）或独立的镜像仓库，避免并发执行 `sync_mirror push` 产生远端覆盖冲突；本地验收完毕后再通过内部主仓 MR/PR 合入主干。
-2. **严禁绕过脱敏同步直接强推**  
-   切勿将包含 `.env`、内部依赖包或私有历史的内部主分支直接 `git push` 或 `--force` 推送至外部镜像远端。当镜像远端存在未拉取提交时，请始终先执行 `sync_mirror pull` 对齐，再执行 `push`。
-3. **补充项目专属敏感词正则**  
-   内置脱敏门禁覆盖通用私网 IP、私钥、常见环境变量与 `.whl` 包名；对于企业内部域名、专有项目代号或内部组件前缀，强烈建议在本地配置文件的 `extra_redact_patterns` 中显式补充正则。
-4. **本地实机验收服务依赖**  
-   `verify-live` 仅负责编排与核验，执行前需确保目标项目的本地后端、前端、数据库等真实服务已就绪；如涉及数据库表结构变更，需遵循项目自身的数据库变更审批红线。
-5. **平台兼容性**  
-   当前版本内置执行脚本基于 Windows PowerShell 5.1+（`.ps1` / `.cmd`）实现，兼容默认执行策略受限的 Windows 环境；macOS / Linux 用户可参考脚本内的 `orca` / `git` / `gh` 调用协议自行封装 Shell 入口。
-6. **插件启停与规则作用域**  
-   `rules/AGENTS.md` 随插件启用状态自动挂载与卸载，不会修改用户的全局配置文件。在不需要远程 Orca 联动的场景下，可在 Antigravity **Customizations → Installed** 页面随时一键停用。
+1. **多人共用镜像仓时注意分分支**  
+   如果有多台机器同时对接同一个外部镜像仓，建议各自切独立分支（比如 `dev-xxx`）或各自用独立镜像仓，避免往同一个分支同时推送造成覆盖；本地验收完再从主仓正常提 PR / MR 合并。
+2. **不要绕过同步脚本直推镜像**  
+   本地主分支里往往带有 `.env` 或私有依赖的历史记录，不要直接 `git push` 或强推到外部镜像。如果镜像仓上有远程代理刚合并的新提交，先跑 `pull` 再跑 `push`。
+3. **按项目补充敏感词**  
+   默认规则只拦常见的私网 IP、私钥、环境变量和 `.whl` 文件名。如果你的项目有特殊的内部域名、项目代号或私有包前缀，建议补进配置里的 `extra_redact_patterns`。
+4. **本地实机测试前提**  
+   插件负责串起测试和验收步骤，实际跑真机复测前需要先确认本地的后端、前端和数据库服务已经启动。
+5. **当前平台支持**  
+   现阶段内置脚本基于 Windows PowerShell 5.1+（`.ps1` / `.cmd`）编写，适合 Windows 下的默认终端环境；macOS / Linux 可以按相同命令逻辑封装成 Shell 脚本使用。
+6. **随时启停**  
+   协作规则会跟着插件自动开启或关闭，不会改动你的全局配置。平时不需要联动 Orca 时，在 Antigravity 左侧 **Customizations → Installed** 页面关掉即可。
