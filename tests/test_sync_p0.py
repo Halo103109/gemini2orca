@@ -199,7 +199,7 @@ class TestP03ContentScan(DualRemoteCase):
             "utf32_bom": {"u32.txt": SECRET_LINE.encode("utf-32")},
             "utf8_bom": {"bom.txt": b"\xef\xbb\xbf" + SECRET_LINE.encode()},
             "gbk": {"gbk.txt": f"# 数据库配置\n{SECRET_LINE}\n".encode("gbk")},
-            "stray_nul": {"nul.txt": b"\x00" + SECRET_LINE.encode()},
+            "stray_nul": {"stray_nul.txt": b"\x00" + SECRET_LINE.encode()},
             "svg": {"logo.svg": f"<svg><!-- {token} --></svg>\n"},
             "lockfile": {"package-lock.json": f'{{"resolved": "https://u:{SECRET}@npm.example/x.tgz"}}\n'},
             "text_named_png": {"fake.png": SECRET_LINE + "\n"},

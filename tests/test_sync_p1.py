@@ -177,7 +177,7 @@ class TestPullStateMachine(DualRemoteCase):
         self.assertEqual((self.local / "app.py").read_text(encoding="utf-8"), "print('local')\n")
 
         self.fail_with("conflicts in: app.py", "pull", "--apply")
-        (self.local / "app.py").write_text("print('merged')\n", encoding="utf-8")
+        (self.local / "app.py").write_text("print('merged')\n", encoding="utf-8", newline="\n")
         git(self.local, "add", "-A")
         git(self.local, "commit", "-m", "resolve")
         self.ok("mark-synced")
