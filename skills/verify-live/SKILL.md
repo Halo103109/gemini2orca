@@ -31,14 +31,20 @@ $Sync    = "$env:USERPROFILE\.gemini\config\plugins\gemini2orca\skills\sync-mirr
 
 ## 2. 三段式实机验收流水线
 
+### 测试脚本与服务地址探测顺序（探测不到就直接问用户）
+
+每个项目的目录结构、测试脚本路径和本地端口都不同，执行验收前按以下 3 步顺序确定命令，**绝不把其他项目的脚本路径或端口号硬套到当前项目**：
+
+1. **优先读取显式配置**：检查 `<项目根目录>\.git\gemini2orca.local.json`（或全局 `~/.gemini/config/gemini2orca.local.json`）中的 `verify` 字段（`offline_cmd`、`live_health_cmd`、`backend_url`、`frontend_url`），若已配置直接按配置执行；
+2. **其次从项目文件自动探测**：检查项目根目录的 `AGENTS.md`、`README.md`、`scripts/` 目录（如 `verify.cmd` / `verify_live.cmd`）、`package.json`、`Makefile`、`pyproject.toml`、`go.mod`、`pom.xml` 等，识别项目自带的测试命令与启动端口；
+3. **探测不到时直接询问用户（兜底方案）**：如果上述两步仍无法确定离线测试命令、服务探活方式或本地前后端地址，**直接停下来向用户一次性问清楚**（要跑哪条测试命令、本地服务地址是什么、本次是否需要浏览器实测）；拿到答案后可询问是否顺手写入 `<项目根目录>\.git\gemini2orca.local.json` 的 `verify` 字段，以便后续复用、不再重复询问。
+
 ### 阶段 A：静态与离线单测门禁
-- 若项目提供统一离线门禁脚本（如 `.\scripts\verify.cmd`），优先运行快速门禁 + 改动模块定向单测（改动面大时跑全量）；
-- 若无统一脚本，按项目技术栈执行类型检查/编译与对应测试套件（如 `pytest`、`npm test`、`go test`、`mvn test`）。
+- 按上面确定好的离线测试/门禁命令执行静态检查与对应模块单元测试（改动面大时跑全量）。
 - 任一失败即判定未通过，无需继续进入真机阶段。
 
 ### 阶段 B：本地服务存活与基础探针
-- 若项目提供实机探活脚本（如 `.\scripts\verify_live.cmd`），优先运行并核验全部检查通过；
-- 否则直接核验本地后端健康接口、前端开发服务器以及数据库迁移状态（如 Alembic / Prisma / Flyway 是否在最新 head）均就绪；
+- 按确定好的探活脚本或本地服务地址核验后端、前端与数据库迁移状态均已就绪；
 - 若本地服务未启动，明确告知用户或按授权启动后再验，绝不假装通过。
 
 ### 阶段 C：聚焦目标的真机实测

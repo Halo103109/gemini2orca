@@ -86,9 +86,9 @@ $Sync    = "$env:USERPROFILE\.gemini\config\plugins\gemini2orca\skills\sync-mirr
 
 ## 阶段 4：本地真实环境三段式验收
 
-按 `verify-live` 技能执行本地验收：
-1. **静态与离线单测**：优先运行项目自带离线门禁脚本（如 `.\scripts\verify.cmd`）；若无统一脚本，则按项目技术栈执行编译/类型检查与对应模块单元测试。
-2. **本地服务探活**：优先运行项目探活脚本（如 `.\scripts\verify_live.cmd`）；否则核验本地后端、前端与数据库服务及迁移状态均已就绪。
+按 `verify-live` 技能执行本地验收（**先读 `gemini2orca.local.json` 的 `verify` 配置 → 再从项目 `AGENTS.md` / `scripts/` / `package.json` / `Makefile` 等自动探测 → 探测不到时直接询问用户确认命令与本地服务地址，绝不瞎猜**）：
+1. **静态与离线单测**：执行确定好的离线门禁或对应模块单元测试；
+2. **本地服务探活**：执行探活脚本或核验本地前后端与数据库服务已就绪；
 3. **真机实测**：用内置浏览器或本地 API 脚本复测目标页面/接口，确认 0 `pageerror`、0 `console.error`、0 异常 HTTP 4xx/5xx，且结果完全符合验收标准。
 
 ---

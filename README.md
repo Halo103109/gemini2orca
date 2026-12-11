@@ -192,9 +192,18 @@ git remote add github https://github.com/<owner>/<mirror-repo>.git
   "extra_blocked_paths": [
     "^data/private/",
     "^internal_configs/"
-  ]
+  ],
+  "verify": {
+    "offline_cmd": ".\\scripts\\verify.cmd -Quick",
+    "live_health_cmd": ".\\scripts\\verify_live.cmd",
+    "remote_test_cmd": "pytest tests/unit && npm run typecheck",
+    "backend_url": "http://127.0.0.1:8080",
+    "frontend_url": "http://localhost:5173"
+  }
 }
 ```
+
+> `verify` 段完全可选：如果不配，`verify-live` 会先从项目的 `AGENTS.md`、`scripts/`、`package.json`、`Makefile` 等文件自动探测测试命令；探测不到时会直接向你询问确认，不会瞎猜脚本路径或端口号。
 
 ---
 

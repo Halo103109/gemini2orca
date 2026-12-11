@@ -403,6 +403,26 @@ $ResolvedOrcaRepo = $RepoInfo.Selector
 $ResolvedAgent = Resolve-Setting -CliVal $Agent -PropName "agent" -DefaultVal "claude"
 $ResolvedLabel = Resolve-Setting -CliVal $Label -PropName "label" -DefaultVal "orca-fix"
 
+function Resolve-VerifySetting {
+    param([string]$PropName)
+    foreach ($cfg in @($ProjectCfg, $GlobalCfg)) {
+        $vObj = Get-JsonProp $cfg "verify"
+        if ($null -ne $vObj) {
+            $val = Get-JsonProp $vObj $PropName
+            if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
+                return ([string]$val).Trim()
+            }
+        }
+    }
+    return ""
+}
+
+$VerifyOfflineCmd    = Resolve-VerifySetting -PropName "offline_cmd"
+$VerifyLiveHealthCmd = Resolve-VerifySetting -PropName "live_health_cmd"
+$VerifyRemoteTestCmd = Resolve-VerifySetting -PropName "remote_test_cmd"
+$VerifyBackendUrl    = Resolve-VerifySetting -PropName "backend_url"
+$VerifyFrontendUrl   = Resolve-VerifySetting -PropName "frontend_url"
+
 function Assert-OrcaReady {
     if (-not $OrcaExe) {
         throw "orca.exe not found. Ensure Orca Desktop is installed and logged in."
@@ -466,6 +486,18 @@ switch ($Action) {
             try { (& $GhExe auth status 2>&1) | Select-Object -First 3 | ForEach-Object { Write-Host ("     " + $_) } } finally { $ErrorActionPreference = $prev }
         } else {
             Write-Host "[OPTIONAL] gh CLI is installed but not logged in. Run 'gh auth login' once for GitHub Issues, or use -NoIssue." -ForegroundColor Yellow
+        }
+
+        Write-Host ""
+        Write-Host "--- 3. Project Verification Config (optional) ---" -ForegroundColor Cyan
+        if ($VerifyOfflineCmd -or $VerifyLiveHealthCmd -or $VerifyRemoteTestCmd -or $VerifyBackendUrl -or $VerifyFrontendUrl) {
+            if ($VerifyOfflineCmd)    { Write-Host ("  offline_cmd      : " + $VerifyOfflineCmd) }
+            if ($VerifyLiveHealthCmd) { Write-Host ("  live_health_cmd  : " + $VerifyLiveHealthCmd) }
+            if ($VerifyRemoteTestCmd) { Write-Host ("  remote_test_cmd  : " + $VerifyRemoteTestCmd) }
+            if ($VerifyBackendUrl)    { Write-Host ("  backend_url      : " + $VerifyBackendUrl) }
+            if ($VerifyFrontendUrl)   { Write-Host ("  frontend_url     : " + $VerifyFrontendUrl) }
+        } else {
+            Write-Host "  (not configured — verify-live will auto-detect from project files or ask user)"
         }
     }
 
@@ -577,6 +609,11 @@ switch ($Action) {
         } else {
             $promptLines += ("目标任务：" + $Title)
         }
+        $remoteTestReq = if ($VerifyRemoteTestCmd) {
+            "1. 补齐或更新对应单元测试，并在远程环境跑通离线检查命令：" + $VerifyRemoteTestCmd + "。"
+        } else {
+            "1. 补齐或更新对应单元测试，并在远程环境跑通不依赖本地内网环境的全部静态与离线单测检查。"
+        }
         $promptLines += @(
             "",
             "--- 本地实测问题描述与验收标准（已脱敏） ---",
@@ -584,7 +621,7 @@ switch ($Action) {
             "---",
             "",
             "完成要求：",
-            "1. 补齐或更新对应单元测试，并在远程环境跑通不依赖本地内网环境的全部静态与离线单测检查。",
+            $remoteTestReq,
             ("2. 完成后只将修复提交并推送到当前特性分支（origin/<你的分支名>），不要提前合入 origin/" + $ResolvedBaseBranch + "，也不要提前关闭 Issue（若项目使用 docs/milestones/ 追踪进度，目标最高标为 [~]）；等待本地 Verifier 拉取特性分支做真实环境复测并回发「验收通过」指令后，再由你合入 origin/" + $ResolvedBaseBranch + " 并关闭对应 Issue。"),
             "3. 最后用清晰自然语言输出 4 点交付摘要（改动文件清单、功能与逻辑概述、验证证据、特性分支名与本地真机复测重点）。"
         )
