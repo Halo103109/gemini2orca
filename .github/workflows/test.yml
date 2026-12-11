@@ -1,0 +1,41 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.x"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Show versions
+        run: |
+          python --version
+          git --version
+      - name: Run offline tests
+        run: python -I -B -m unittest discover -s tests -v
+      - name: Check that the tests left no files behind
+        shell: bash
+        run: |
+          test -z "$(git status --porcelain --ignored)" || { git status --porcelain --ignored; exit 1; }

@@ -82,6 +82,7 @@ gemini2orca/
 │   ├── orca_handoff.py       # doctor / status / ensure-label / dispatch / read / reply / approve
 │   └── sync_mirror.py        # status / init-mirror / review / preview / discard / pull / push / mark-synced
 ├── tests/                    # 自动化单元测试与真实 Git 仓库端到端对抗性回归测试
+├── .github/workflows/test.yml # Linux / macOS / Windows 三平台自动化回归 CI
 └── skills/
     ├── orca-loop/SKILL.md    # 完整自动化闭环总控（可用 /orca-loop 一键触发）
     ├── handoff-orca/SKILL.md # 单步 Orca 交互
