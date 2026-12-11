@@ -1,61 +1,67 @@
 ---
 name: sync-mirror
 description: >-
-  Use whenever syncing, pulling, previewing a remote Orca feature branch, or
-  pushing sanitized code between an internal primary Git remote (origin) and a
-  sanitized mirror remote (e.g. github) used by remote Orca agents. Prevents
-  leaking .env, internal wheels, and secret directories.
+  Dual-remote sanitized Git sync & feature-branch preview ONLY (双端脱敏同步：
+  查看同步状态 status / 拉取特性分支试跑 pull -Branch / 增量拉齐 pull / 脱敏推送 push /
+  锁定同步锚点 mark-synced). Only needed for dual-remote repos (internal origin +
+  external mirror). For full end-to-end dev/verify/sync automation, use orca-loop.
 ---
 
 # Gemini2Orca：双端仓库脱敏双向同步（sync-mirror）
 
-本技能由 `gemini2orca` 插件提供。配套脚本位于本技能同级目录的 `scripts\sync_mirror.cmd`（包装 `scripts\sync_mirror.ps1`）。
+本技能用于管理**内部主远端（`origin`）↔ 外部脱敏镜像远端（如 `github`）**之间的安全增量同步，以及未合并特性分支的本地试跑。
 
-> **零配置自动识别**：在目标业务仓库目录中执行（或传 `-RepoPath <项目目录>`），脚本会自动读取当前 Git 分支、镜像远端（优先 `github` 或指向 `github.com` 的远端）、已有同步锚点（`.git/github-sync-state.json`）以及项目 `.venv` 中的 Python，直接复用本机 Git 凭据登录态。
+> **单 GitHub 仓模式提示**：如果当前项目本身只有一个指向 GitHub 的 `origin` 远端（不存在独立内部仓），不需要使用本脚本，直接运行标准 `git fetch` / `git pull` / `git push` 即可。
+
+### 标准脚本入口
+
+默认全局安装路径（若装在项目 `.agents/plugins/gemini2orca/`，请替换为对应目录；执行前切换到目标项目根目录，或传 `-RepoPath <项目目录>`）：
+
+```powershell
+$Sync = "$env:USERPROFILE\.gemini\config\plugins\gemini2orca\skills\sync-mirror\scripts\sync_mirror.cmd"
+```
+
+> 脚本自动读取当前 Git 分支、镜像远端、已有同步锚点（`.git/github-sync-state.json`）与项目 `.venv` 中的 Python，并自动合并 `~/.gemini/config/gemini2orca.local.json` 与 `<项目>/.git/gemini2orca.local.json` 中的 `extra_blocked_paths`。
 
 ---
 
 ## 硬性安全红线（严禁违反）
 
-1. **禁止直接将含敏感历史的内部主分支直推到外部镜像远端**，也禁止强推覆盖远端历史；所有外推均通过脚本的隔离临时 worktree 过滤敏感路径后提交推送。
-2. **禁止删除或覆盖**本地 `.env`、`backend/wheels/`、`data/`、`*.whl`、`*.pem`、`*.key` 等受保护文件。
+1. **禁止直接将含敏感历史的内部主分支直推或强推到外部镜像远端**；所有外推均通过脚本的独立临时 `git worktree` 过滤敏感路径并经全树路径复查后再提交推送。
+2. **禁止删除或覆盖**本地受保护文件（`.env*`、`backend/wheels/`、`data/secrets/`、`secrets/`、`*.whl`、`*.pem`、`*.key` 及 `extra_blocked_paths` 中的路径）。
 3. **禁止在未获用户确认前自动 `git commit` 或推送至正式远端**（除非用户已明确授权完整闭环）。
 
 ---
 
 ## 工作流 A0：拉取 Orca 未合入的特性分支到本地试跑（不动同步锚点）
 
-在本地 Verifier 复测远程 Orca 尚未合入基准分支的改动时使用：
-
-```powershell
-# 1. 干跑预览差异、迁移与路由变更
-& "<本技能目录>\scripts\sync_mirror.cmd" pull -Branch <orca特性分支名>
-
-# 2. 将差异应用到本地工作区试跑（不动 .git/github-sync-state.json 锚点）
-& "<本技能目录>\scripts\sync_mirror.cmd" pull -Branch <orca特性分支名> -Apply
-```
-
-- 复测未通过：清理本地试跑改动，用 `handoff-orca` 打回 Orca 在原特性分支继续修；
-- 复测全部通过：用 `handoff-orca` 的 `approve` 放行合入并关单，待 Orca 确认合入后清理试跑改动，再走下方 **工作流 A** 正式拉齐。
+1. 先记录 `git status --porcelain` 确认工作区干净，再预览并应用增量补丁：
+   ```powershell
+   & $Sync pull -Branch <orca特性分支名>
+   & $Sync pull -Branch <orca特性分支名> -Apply
+   ```
+2. 验收结束后按安全方式清理试跑改动（`git checkout -- .` + 仅删除试跑新增的未追踪文件，**严禁 `git clean -fdx`**）：
+   - **未通过**：用 `handoff-orca` 的 `reply -MessageFile` 打回原特性分支继续修；
+   - **全部通过**：用 `handoff-orca` 的 `approve` 放行合并，待 Orca 确认合入后再走下方 **工作流 A** 正式拉齐。
 
 ---
 
 ## 工作流 A：从脱敏镜像基准分支拉取回本地
 
 ```powershell
-# 1. 查看双端状态与拉取预览
-& "<本技能目录>\scripts\sync_mirror.cmd" status
-& "<本技能目录>\scripts\sync_mirror.cmd" pull
-
-# 2. 增量应用到本地当前分支
-& "<本技能目录>\scripts\sync_mirror.cmd" pull -Apply
+& $Sync status
+& $Sync pull
+& $Sync pull -Apply
 ```
 
-- 如有 3-way 冲突，解决冲突并跑通本地自检；
-- 如改动涉及 Alembic 迁移、Prompt 清单哈希或接口路由鉴权，务必跑项目离线门禁复核；
+- 如有 3-way 冲突，解决冲突并跑通项目离线检查与单测（涉及数据库迁移、Prompt 清单或接口鉴权变更时重点复核）；
 - 提交本地分支并推送内部 `origin` 后，锁定最新同步锚点：
   ```powershell
-  & "<本技能目录>\scripts\sync_mirror.cmd" mark-synced
+  & $Sync mark-synced
+  ```
+- 若切换了新的开发分支、遇到锚点分支不一致提示，按提示切回原分支或显式重设新分支锚点：
+  ```powershell
+  & $Sync mark-synced -GitlabBranch <新分支> -GithubBranch <新分支>
   ```
 
 ---
@@ -63,12 +69,10 @@ description: >-
 ## 工作流 B：将本地分支脱敏推送至镜像远端
 
 ```powershell
-# 1. 先检查状态并干跑预览（确认无未拉取远端提交，且敏感路径均标为 [BLOCKED]）
-& "<本技能目录>\scripts\sync_mirror.cmd" status
-& "<本技能目录>\scripts\sync_mirror.cmd" push
-
-# 2. 正式执行隔离 worktree 脱敏同步并推送
-& "<本技能目录>\scripts\sync_mirror.cmd" push -Execute -Message "sync: <简明摘要>"
+& $Sync status
+& $Sync push
+& $Sync push -Execute -Message "sync: <简明摘要>"
 ```
 
-- 推送完成后，远程 Orca 环境即可直接 `git pull` 获取最新脱敏基线。
+- 推送前若远端镜像存在未拉取提交，脚本会强制阻止覆盖，请先完成 **工作流 A** 再推送；
+- 干跑预览确认敏感路径均标为 `[BLOCKED]` 后再加 `-Execute` 执行。

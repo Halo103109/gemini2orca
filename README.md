@@ -99,11 +99,11 @@ gemini2orca/
 
 为了避免把敏感信息带到远程环境或外部镜像，脚本在**文本**和**文件**两个层面分别做了保护：
 
-- **发消息前扫文本**：执行 `dispatch`、`reply`、`approve` 时，会先用正则扫描标题和正文。只要出现私网 IP（`10.*` / `172.16-31.*` / `192.168.*`）、私钥块（`BEGIN ... PRIVATE KEY`）、常见密钥赋值（如 `DATABASE_URL=`、`API_KEY=`）、私网 SSH 地址、`.whl` 包名或自定义关键词，就直接中断发送。
-- **推代码时隔离目录**：
-  - 双端同步状态记录在仓库本地的 `.git/github-sync-state.json` 里；
-  - 往镜像仓推送时，不在当前工作区直接动提交历史，而是临时拉起一个独立的 `git worktree`，只同步过滤后的增量文件，提交前再把整个镜像目录扫一遍，拦截 `.env`、`.env.*`（`.env.example` 除外）、`backend/wheels/`、`data/`、`*.whl`、`*.pem`、`*.key`；
-  - 本地试跑远程未合并的特性分支（`pull -Branch <branch> -Apply`）时，只应用 3-way 增量补丁，**不会改动同步记录**，测完不通过可以直接丢弃还原。
+- **发消息前扫文本**：执行 `dispatch`、`reply`、`approve`（均支持 `-BodyFile` / `-MessageFile` 传长文本，避免终端转义）时，会先用正则扫描标题和正文。只要出现私网 IP（`10.*` / `172.16-31.*` / `192.168.*`）、私钥块（`BEGIN ... PRIVATE KEY`）、常见密钥赋值（如 `DATABASE_URL=`、`API_KEY=`）、私网 SSH 地址、`.whl` 包名或自定义关键词，就直接中断发送。
+- **推代码时隔离目录（双远端模式）**：
+  - 如果项目本身只有一个 GitHub 远端（单仓模式），直接用标准 `git fetch` / `git pull` 即可，无需额外镜像同步；
+  - 如果是“内部主仓 + 外部脱敏镜像”双远端模式，同步记录保存在 `.git/github-sync-state.json` 里；往镜像仓推送时会临时拉起独立 `git worktree`，只同步过滤后的增量文件，提交前再用同一套规则把整个镜像树复查一遍，默认拦截 `.env`、`.env.*`（`.env.example` 除外）、`backend/wheels/`、`data/secrets/`、`secrets/`、`*.whl`、`*.pem`、`*.key`，也支持通过 `extra_blocked_paths` 追加项目专属屏蔽路径；
+  - 本地试跑远程未合并的特性分支（`pull -Branch <branch> -Apply`）时，只应用 3-way 增量补丁，**不会改动同步记录**，测完不通过可以安全还原。
 
 ---
 
@@ -141,9 +141,11 @@ gemini2orca/
 
 > 后续想更新插件，直接到该目录跑一次 `git pull` 就行。
 
-#### 2. 关联镜像远端（首次）
+#### 2. 关联镜像远端（仅双远端脱敏模式需要）
 
-在你的本地项目里，配好外部脱敏镜像远端（默认叫 `github`，也可以是其他指向 `github.com` 的远端名）：
+如果你的项目本身就是单个 GitHub 仓库（`origin` 直接指向 GitHub），**跳过本步**直接跑第 3 步 `doctor` 即可。
+
+如果你需要把内部主仓（`origin`）与外部脱敏镜像仓分开，配好外部镜像远端（默认叫 `github`，也可以是其他指向 `github.com` 的远端名）：
 
 ```powershell
 git remote add github https://github.com/<owner>/<mirror-repo>.git
@@ -186,6 +188,10 @@ git remote add github https://github.com/<owner>/<mirror-repo>.git
   "extra_redact_patterns": [
     "internal\\.example\\.corp",
     "private_pkg_prefix"
+  ],
+  "extra_blocked_paths": [
+    "^data/private/",
+    "^internal_configs/"
   ]
 }
 ```
@@ -198,10 +204,10 @@ git remote add github https://github.com/<owner>/<mirror-repo>.git
    如果有多台机器同时对接同一个外部镜像仓，建议各自切独立分支（比如 `dev-xxx`）或各自用独立镜像仓，避免往同一个分支同时推送造成覆盖；本地验收完再从主仓正常提 PR / MR 合并。
 2. **不要绕过同步脚本直推镜像**  
    本地主分支里往往带有 `.env` 或私有依赖的历史记录，不要直接 `git push` 或强推到外部镜像。如果镜像仓上有远程代理刚合并的新提交，先跑 `pull` 再跑 `push`。
-3. **按项目补充敏感词**  
-   默认规则只拦常见的私网 IP、私钥、环境变量和 `.whl` 文件名。如果你的项目有特殊的内部域名、项目代号或私有包前缀，建议补进配置里的 `extra_redact_patterns`。
-4. **本地实机测试前提**  
-   插件负责串起测试和验收步骤，实际跑真机复测前需要先确认本地的后端、前端和数据库服务已经启动。
+3. **按项目补充敏感词与屏蔽路径**  
+   默认规则只拦常见的私网 IP、私钥、环境变量、`.env*`、`secrets/`、`*.whl` 等通用敏感项。如果你的项目有特殊的内部域名、私有包前缀或特定敏感目录，建议分别补进配置里的 `extra_redact_patterns` 和 `extra_blocked_paths`。
+4. **本地实机测试与远程并发建议**  
+   插件负责串起测试和验收步骤，实际跑真机复测前需要先确认本地的后端、前端和数据库服务已经启动；同一远程 Orca 环境建议同时活跃任务不超过 2 个，避免并发触发 API 限流。
 5. **当前平台支持**  
    现阶段内置脚本基于 Windows PowerShell 5.1+（`.ps1` / `.cmd`）编写，适合 Windows 下的默认终端环境；macOS / Linux 可以按相同命令逻辑封装成 Shell 脚本使用。
 6. **随时启停**  

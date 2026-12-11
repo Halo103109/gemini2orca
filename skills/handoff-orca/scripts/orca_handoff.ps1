@@ -14,7 +14,9 @@
     orca_handoff.cmd dispatch -Title "Fix canvas clipping" -Body "Steps..." -NoIssue
     orca_handoff.cmd read -Session orca_session_id:<uuid>
     orca_handoff.cmd reply -Session orca_session_id:<uuid> -Message "Retest found ..."
+    orca_handoff.cmd reply -Session orca_session_id:<uuid> -MessageFile .\retest-report.md
     orca_handoff.cmd approve -Session orca_session_id:<uuid> -IssueNumber 7 -Message "Local live retest passed"
+    orca_handoff.cmd approve -Session orca_session_id:<uuid> -IssueNumber 7 -MessageFile .\verify-summary.md
 #>
 [CmdletBinding()]
 param(
@@ -39,6 +41,7 @@ param(
     [string]$OrcaRepo = "",
     [string]$Session = "",
     [string]$Message = "",
+    [string]$MessageFile = "",
     [int]$Limit = 10,
     [switch]$Now,
     [switch]$NoIssue,
@@ -411,8 +414,16 @@ function Assert-OrcaReady {
 
 switch ($Action) {
     "doctor" {
+        $repoMode = if (-not $DiscoveredMirror.Remote) {
+            "Local only (no GitHub remote detected)"
+        } elseif ($DiscoveredMirror.Remote -eq "origin") {
+            "Single-remote GitHub (origin; sync_mirror not required)"
+        } else {
+            "Dual-remote sanitized mirror (origin + $($DiscoveredMirror.Remote))"
+        }
         Write-Host "=== Gemini2Orca Environment & Login-State Doctor ===" -ForegroundColor Cyan
         Write-Host ("Repo Root          : " + $RepoRoot)
+        Write-Host ("Repo Mode          : " + $repoMode)
         Write-Host ("Base Branch        : " + $ResolvedBaseBranch + $(if ($DetectedBranch) { " (detected HEAD: $DetectedBranch)" } else { "" }))
         Write-Host ("Mirror Remote      : " + $(if ($DiscoveredMirror.Remote) { "$($DiscoveredMirror.Remote) -> $($DiscoveredMirror.Url)" } else { "<none detected>" }))
         Write-Host ("GitHub Repo Slug   : " + $(if ($ResolvedGithubRepo) { $ResolvedGithubRepo } else { "<not detected; pass -GithubRepo or add github remote>" }))
@@ -558,7 +569,7 @@ switch ($Action) {
 
         $promptLines = @(
             ("请先执行 git fetch origin " + $ResolvedBaseBranch + " 并确保基于最新 origin/" + $ResolvedBaseBranch + " 开展工作。"),
-            "开工前务必先阅读根目录 AGENTS.md、对应子目录 AGENTS.md 以及项目内交付技能（如 .agents/skills/deliver-feature/SKILL.md），严格遵守架构与防踩坑红线。",
+            "开工前若项目根目录或对应子目录存在 AGENTS.md 及项目内交付技能文档，请先阅读并严格遵守其中的架构与防踩坑规范。",
             ""
         )
         if ($issueNum) {
@@ -574,7 +585,7 @@ switch ($Action) {
             "",
             "完成要求：",
             "1. 补齐或更新对应单元测试，并在远程环境跑通不依赖本地内网环境的全部静态与离线单测检查。",
-            ("2. 完成后只将修复提交并推送到当前特性分支（origin/<你的分支名>），不要提前合入 origin/" + $ResolvedBaseBranch + "，也不要提前关闭 Issue，里程碑目标最高标为 [~]；等待本地 Verifier 拉取特性分支做真实环境复测并回发「验收通过」指令后，再由你合入 origin/" + $ResolvedBaseBranch + " 并关闭对应 Issue。"),
+            ("2. 完成后只将修复提交并推送到当前特性分支（origin/<你的分支名>），不要提前合入 origin/" + $ResolvedBaseBranch + "，也不要提前关闭 Issue（若项目使用 docs/milestones/ 追踪进度，目标最高标为 [~]）；等待本地 Verifier 拉取特性分支做真实环境复测并回发「验收通过」指令后，再由你合入 origin/" + $ResolvedBaseBranch + " 并关闭对应 Issue。"),
             "3. 最后用清晰自然语言输出 4 点交付摘要（改动文件清单、功能与逻辑概述、验证证据、特性分支名与本地真机复测重点）。"
         )
         $fullPrompt = $promptLines -join "`n"
@@ -619,12 +630,17 @@ switch ($Action) {
     "reply" {
         Assert-OrcaReady
         if (-not $Session) { throw "reply requires -Session (e.g. orca_session_id:...)." }
-        if ([string]::IsNullOrWhiteSpace($Message)) { throw "reply requires -Message." }
-        Assert-SanitizedText -Text $Message -FieldName "Message" -ExtraPatterns $ExtraPatterns
-        $sendArgs = @("agent", "send", "--environment", $ResolvedOrcaEnv, $Session, $Message, "--json")
+        $replyText = $Message
+        if ($MessageFile) {
+            if (-not (Test-Path $MessageFile)) { throw "MessageFile not found: $MessageFile" }
+            $replyText = Get-Content -Path $MessageFile -Raw -Encoding UTF8
+        }
+        if ([string]::IsNullOrWhiteSpace($replyText)) { throw "reply requires -Message or -MessageFile." }
+        Assert-SanitizedText -Text $replyText -FieldName "Message" -ExtraPatterns $ExtraPatterns
+        $sendArgs = @("agent", "send", "--environment", $ResolvedOrcaEnv, $Session, $replyText, "--json")
         if ($Now) { $sendArgs += "--now" }
         if ($DryRun) {
-            Write-Host ("[DRY-RUN] Would send sanitized reply (" + $Message.Length + " chars) to " + $Session + " on env '" + $ResolvedOrcaEnv + "'") -ForegroundColor Cyan
+            Write-Host ("[DRY-RUN] Would send sanitized reply (" + $replyText.Length + " chars) to " + $Session + " on env '" + $ResolvedOrcaEnv + "'") -ForegroundColor Cyan
             return
         }
         $res = Invoke-NativeSafe -ExePath $OrcaExe -ArgList $sendArgs -RepoRoot $RepoRoot
@@ -635,7 +651,12 @@ switch ($Action) {
     "approve" {
         Assert-OrcaReady
         if (-not $Session) { throw "approve requires -Session (e.g. orca_session_id:...)." }
-        $extra = if ([string]::IsNullOrWhiteSpace($Message)) { "本地单测与真机实测全部通过。" } else { $Message }
+        $rawExtra = $Message
+        if ($MessageFile) {
+            if (-not (Test-Path $MessageFile)) { throw "MessageFile not found: $MessageFile" }
+            $rawExtra = Get-Content -Path $MessageFile -Raw -Encoding UTF8
+        }
+        $extra = if ([string]::IsNullOrWhiteSpace($rawExtra)) { "本地单测与真机实测全部通过。" } else { $rawExtra }
         Assert-SanitizedText -Text $extra -FieldName "Message" -ExtraPatterns $ExtraPatterns
         $issuePart = if ($IssueNumber) { "并关闭 Issue #$IssueNumber（若远程环境未登录 gh 请在回复中说明，本地代为关闭）" } else { "并关闭对应 Issue（若远程环境未登录 gh 请在回复中说明）" }
         $approveLines = @(
@@ -643,8 +664,8 @@ switch ($Action) {
             $extra,
             "",
             "请完成收尾操作：",
-            ("1. 若本次涉及 docs/milestones/ 中已标 [~] 的目标，可按验收结论勾选为 [x] 并同步刷新 docs/ROADMAP.md 计数（文档中禁止出现代码托管平台名称），再将当前特性分支干净合入（fast-forward 或 rebase 后合并）到最新 origin/" + $ResolvedBaseBranch + " 并推送 origin " + $ResolvedBaseBranch + "；"),
-            "2. " + $issuePart + "；",
+            ("1. 若项目使用 docs/milestones/ 与 docs/ROADMAP.md 追踪进度且本次涉及已标 [~] 的目标，可按验收结论勾选为 [x] 并同步刷新计数（文档中禁止出现代码托管平台名称）；随后将当前特性分支干净合入（fast-forward 或 rebase 后合并）到最新 origin/" + $ResolvedBaseBranch + " 并推送 origin " + $ResolvedBaseBranch + "；"),
+            ("2. " + $issuePart + "；"),
             ("3. 如远端特性分支已合入且不再需要，清理远端特性分支，最后简短回复最终 " + $ResolvedBaseBranch + " commit SHA 与关闭结果。")
         )
         $approveMsg = $approveLines -join "`n"

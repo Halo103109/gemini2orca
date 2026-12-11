@@ -75,7 +75,8 @@ $PushBlockedPatterns = @(
     '^\.env$',
     '^\.env\.(?!example$)',
     '^backend/wheels/',
-    '^data/',
+    '^data/secrets/',
+    '(^|/)secrets?/',
     '\.whl$',
     '\.pem$',
     '\.key$'
@@ -86,11 +87,26 @@ $PullSkippedPatterns = @(
     '^\.env$',
     '^\.env\.(?!example$)',
     '^backend/wheels/',
-    '^data/',
+    '^data/secrets/',
+    '(^|/)secrets?/',
     '^\.stitch/',
+    '\.whl$',
     '\.pem$',
     '\.key$'
 )
+
+foreach ($cfg in @($GlobalCfg, $ProjectCfg)) {
+    $extraBlocked = Get-JsonProp $cfg "extra_blocked_paths"
+    if ($null -ne $extraBlocked) {
+        foreach ($pat in @($extraBlocked)) {
+            $s = [string]$pat
+            if (-not [string]::IsNullOrWhiteSpace($s)) {
+                $PushBlockedPatterns += $s
+                $PullSkippedPatterns += $s
+            }
+        }
+    }
+}
 
 function Test-MatchesAny {
     param([string]$Path, [string[]]$Patterns)
@@ -212,11 +228,18 @@ function Write-SyncState {
     [System.IO.File]::WriteAllText($StateFile, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
 }
 
+function Assert-DualRemoteConfigured {
+    param([hashtable]$State)
+    if ($State.github_remote -eq "origin") {
+        throw "Detected single-remote GitHub mode (mirror remote == 'origin'). sync_mirror is only needed for dual-remote sanitized sync (internal 'origin' + separate mirror remote). For a single GitHub repo, use standard 'git fetch origin <branch>' / 'git pull' directly."
+    }
+}
+
 function Assert-OnGitlabBranch {
     param([string]$Expected)
     $cur = Get-CurrentBranch
     if ($cur -ne $Expected) {
-        throw "Expected to be on branch '$Expected', but currently on '$cur'. Please checkout '$Expected' first or pass -GitlabBranch $cur."
+        throw ("Current branch is '$cur', but the recorded sync anchor is on '$Expected'. Switch back with 'git checkout $Expected', OR re-anchor on '$cur' with 'sync_mirror.cmd mark-synced -GitlabBranch $cur -GithubBranch $cur' (or pass -GitlabBranch $cur -GithubBranch $cur).")
     }
 }
 
@@ -259,6 +282,7 @@ function Get-DeltaEntries {
 
 function Show-Status {
     $state = Read-SyncState
+    Assert-DualRemoteConfigured -State $state
     $ghTip = Ensure-GithubFetched -State $state
     $head  = ((Invoke-Git @("rev-parse", "HEAD")).Output -join "").Trim()
     $curBr = Get-CurrentBranch
@@ -268,6 +292,9 @@ function Show-Status {
     Write-Host "=== Gemini2Orca Dual-Remote Sync Status ===" -ForegroundColor Green
     Write-Host "Repository          : $RepoRoot"
     Write-Host "Current branch      : $curBr (HEAD: $($head.Substring(0,7)))"
+    if ($curBr -ne $state.gitlab_branch) {
+        Write-Host ("[NOTE] Recorded sync branch is '$($state.gitlab_branch)', while HEAD is on '$curBr'. Switch back to '$($state.gitlab_branch)' or run 'sync_mirror.cmd mark-synced -GitlabBranch $curBr -GithubBranch $curBr' to re-anchor.") -ForegroundColor Yellow
+    }
     Write-Host "Working tree dirty  : $($dirty.Count) item(s)"
     Write-Host "Mirror remote tip   : $($state.github_remote)/$($state.github_branch) -> $($ghTip.Substring(0,7))"
     Write-Host "Last synced mirror  : $(if ($state.last_github_commit) { $state.last_github_commit.Substring(0,7) } else { '<not set>' })"
@@ -303,6 +330,7 @@ function Show-Status {
 
 function Invoke-PullFromGithub {
     $state = Read-SyncState
+    Assert-DualRemoteConfigured -State $state
     Assert-OnGitlabBranch -Expected $state.gitlab_branch
     $ghTip = Ensure-GithubFetched -State $state
 
@@ -486,6 +514,7 @@ if forward_from_head:
 
 function Invoke-PushToGithub {
     $state = Read-SyncState
+    Assert-DualRemoteConfigured -State $state
     Assert-OnGitlabBranch -Expected $state.gitlab_branch
     $ghTip = Ensure-GithubFetched -State $state
     $head  = ((Invoke-Git @("rev-parse", "HEAD")).Output -join "").Trim()
@@ -538,33 +567,31 @@ function Invoke-PushToGithub {
 
     if (Test-Path $WorktreeDir) {
         [void](Invoke-Git @("worktree", "remove", "--force", $WorktreeDir) -AllowFail)
-        if (Test-Path $WorktreeDir) { Remove-Item -Recurse -Force $WorktreeDir }
+        if (Test-Path $WorktreeDir) { Remove-Item -Recurse -Force $WorktreeDir -ErrorAction SilentlyContinue }
     }
 
-    $pyPushFile    = Join-Path $GitDir "gh-push-helper.py"
-    $pathsPushFile = Join-Path $GitDir "gh-push-paths.txt"
+    $pyPushFile     = Join-Path $GitDir "gh-push-helper.py"
+    $pathsPushFile  = Join-Path $GitDir "gh-push-paths.txt"
+    $blockedPatFile = Join-Path $GitDir "gh-push-blocked.txt"
     try {
         [void](Invoke-Git @("worktree", "add", "--force", $WorktreeDir, $state.mirror_branch))
 
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $serialized = (@($allowed | ForEach-Object { "$($_.Status)`t$($_.Path)" }) -join "`n")
         [System.IO.File]::WriteAllText($pathsPushFile, $serialized, $utf8NoBom)
+        [System.IO.File]::WriteAllText($blockedPatFile, ($PushBlockedPatterns -join "`n"), $utf8NoBom)
 
         $py = Resolve-PythonExe
         $pySync = @'
 import re, subprocess, sys
 from pathlib import Path
 
-repo, wt, src_ref, items_file = sys.argv[1:5]
+repo, wt, src_ref, items_file, blocked_file = sys.argv[1:6]
 items = [line for line in Path(items_file).read_text(encoding="utf-8").splitlines() if "\t" in line]
 blocked_pats = [
-    re.compile(r"^\.env$"),
-    re.compile(r"^\.env\.(?!example$)"),
-    re.compile(r"^backend/wheels/"),
-    re.compile(r"^data/"),
-    re.compile(r"\.whl$"),
-    re.compile(r"\.pem$"),
-    re.compile(r"\.key$"),
+    re.compile(line)
+    for line in Path(blocked_file).read_text(encoding="utf-8").splitlines()
+    if line.strip()
 ]
 
 def is_blocked(p: str) -> bool:
@@ -590,7 +617,7 @@ if leaks:
     raise SystemExit(f"SECURITY ABORT: blocked paths detected in mirror tree: {leaks}")
 '@
         [System.IO.File]::WriteAllText($pyPushFile, $pySync, $utf8NoBom)
-        & $py $pyPushFile $RepoRoot $WorktreeDir $head $pathsPushFile
+        & $py $pyPushFile $RepoRoot $WorktreeDir $head $pathsPushFile $blockedPatFile
         if ($LASTEXITCODE -ne 0) { throw "Sanitized sync into mirror worktree failed (exit $LASTEXITCODE)." }
 
         $staged = (Invoke-Git @("status", "--porcelain") -WorkingDir $WorktreeDir).Output
@@ -617,15 +644,17 @@ if leaks:
         Write-SyncState -State $state
         Write-Host "[OK] Pushed sanitized changes to $($state.github_remote)/$($state.github_branch) ($($newMirrorTip.Substring(0,7)))!" -ForegroundColor Green
     } finally {
-        if (Test-Path $pyPushFile)    { Remove-Item -Force $pyPushFile -ErrorAction SilentlyContinue }
-        if (Test-Path $pathsPushFile) { Remove-Item -Force $pathsPushFile -ErrorAction SilentlyContinue }
+        if (Test-Path $pyPushFile)     { Remove-Item -Force $pyPushFile -ErrorAction SilentlyContinue }
+        if (Test-Path $pathsPushFile)  { Remove-Item -Force $pathsPushFile -ErrorAction SilentlyContinue }
+        if (Test-Path $blockedPatFile) { Remove-Item -Force $blockedPatFile -ErrorAction SilentlyContinue }
         [void](Invoke-Git @("worktree", "remove", "--force", $WorktreeDir) -AllowFail)
-        if (Test-Path $WorktreeDir) { Remove-Item -Recurse -Force $WorktreeDir }
+        if (Test-Path $WorktreeDir) { Remove-Item -Recurse -Force $WorktreeDir -ErrorAction SilentlyContinue }
     }
 }
 
 function Invoke-MarkSynced {
     $state = Read-SyncState
+    Assert-DualRemoteConfigured -State $state
     Assert-OnGitlabBranch -Expected $state.gitlab_branch
     $dirty = (Invoke-Git @("status", "--porcelain")).Output
     if ($dirty.Count -gt 0 -and -not $ForceDirty) {
