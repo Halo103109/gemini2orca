@@ -5,23 +5,29 @@ Security invariants:
 - Refuses to run bridge logic using a Python interpreter located inside the target repo.
 - Fail-closed on malformed JSON configs or invalid custom regex patterns.
 - Resolves real Git directories via --git-dir / --git-common-dir (worktree & submodule safe).
-- Strips credentials from URLs before logging or printing.
+- Strips credentials from URLs and subprocess diagnostics before logging or printing.
+- Every Git call uses literal pathspecs, an empty hooks directory, a scrubbed GIT_* environment,
+  no credential prompts, a closed stdin and a bounded timeout.
 """
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit
 
 
 class Gemini2OrcaError(RuntimeError):
@@ -83,21 +89,93 @@ def is_windows_store_python_stub(path: str | Path) -> bool:
     return "\\microsoft\\windowsapps\\python" in norm
 
 
+def _path_is_inside(path: Path, root: Path) -> bool:
+    try:
+        Path(os.path.normcase(str(path))).relative_to(Path(os.path.normcase(str(root))))
+        return True
+    except ValueError:
+        return False
+
+
 def ensure_trusted_python(repo_root: Path) -> None:
-    """Refuse to run bridge scripts with an untrusted interpreter inside the target repo."""
+    """Refuse to run bridge scripts with an interpreter or virtualenv located inside the target repo.
+
+    A POSIX venv interpreter is a symlink to the host Python, so the *unresolved* executable and the
+    venv prefixes must be checked as well as the resolved path. This only guards against misuse:
+    `site`/`.pth` code in a virtualenv runs before this function can. The real trust boundary is the
+    caller starting the script with the host Python in isolated mode (`-I`).
+    """
     if os.environ.get("GEMINI2ORCA_ALLOW_REPO_PYTHON") == "1":
         return
-    exe = Path(sys.executable).resolve()
     root = repo_root.resolve()
-    try:
-        exe.relative_to(root)
-    except ValueError:
-        return
-    raise SecurityError(
-        "SECURITY ABORT: Refusing to run Gemini2Orca bridge scripts using a Python "
-        f"interpreter inside the target repository ({exe}). Run with a trusted system "
-        "Python (`py -3 -I` on Windows or `python3 -I` on macOS/Linux)."
+    for raw in (sys.executable, sys.prefix, sys.exec_prefix):
+        if not raw:
+            continue
+        lexical = Path(os.path.abspath(raw))
+        for candidate in (lexical, lexical.parent.resolve() / lexical.name, lexical.resolve()):
+            if _path_is_inside(candidate, root):
+                raise SecurityError(
+                    "SECURITY ABORT: Refusing to run Gemini2Orca bridge scripts using a Python "
+                    f"interpreter or virtualenv inside the target repository ({candidate}). Run with a "
+                    "trusted system Python (`py -3 -I` on Windows or `python3 -I` on macOS/Linux)."
+                )
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics hygiene
+# ---------------------------------------------------------------------------
+
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]{0,30}://)[^/\s\"'<>]*@")
+_SENSITIVE_PARAM_RE = re.compile(
+    r"([?&#;][A-Za-z0-9_.-]{0,40}?(?:token|secret|passwd|password|pwd|key|auth|signature|sig|credential|jwt|code)"
+    r"[A-Za-z0-9_.-]{0,20}=)[^&#;\s\"']+",
+    re.IGNORECASE,
+)
+_DIAGNOSTIC_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_|github_pat_|glpat-|xox[abeoprs]-|sk-|[sr]k_(?:live|test)_)[A-Za-z0-9_-]{10,}"
+    r"|(?<=bearer )[A-Za-z0-9._~+/=-]{8,}",
+    re.IGNORECASE,
+)
+
+
+def redact_diagnostics(text: str) -> str:
+    """Mask URL userinfo, sensitive query/fragment parameters and bare tokens in diagnostic text."""
+    if not text:
+        return ""
+    out = _URL_USERINFO_RE.sub(r"\1***@", text)
+    out = _SENSITIVE_PARAM_RE.sub(r"\1***", out)
+    return _DIAGNOSTIC_TOKEN_RE.sub("***", out)
+
+
+def safe_display(text: str) -> str:
+    """Escape terminal control and bidi characters in untrusted remote text (keeps tab and newline)."""
+    return "".join(
+        ch
+        if ch in "\t\n" or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        else (f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        for ch in text
     )
+
+
+# ---------------------------------------------------------------------------
+# Subprocess execution
+# ---------------------------------------------------------------------------
+
+DEFAULT_TIMEOUT_SECONDS = 600.0
+_WINDOWS_MAX_COMMAND_LINE = 32_000
+
+
+def _default_timeout() -> float:
+    raw = os.environ.get("GEMINI2ORCA_CMD_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not 0 < value < float("inf"):
+        raise ConfigError("GEMINI2ORCA_CMD_TIMEOUT must be a positive number of seconds.")
+    return value
 
 
 def run_cmd(
@@ -109,44 +187,115 @@ def run_cmd(
     input_data: str | bytes | None = None,
     env: dict[str, str] | None = None,
     timeout: float | None = None,
-) -> RunResult | subprocess.CompletedProcess:
-    """Run an external command directly via argv list (never shell=True)."""
-    run_env = os.environ.copy()
-    run_env.setdefault("LC_ALL", "C.UTF-8")
-    if env:
-        run_env.update(env)
+) -> Any:
+    """Run an external command directly via argv list (never shell=True), non-interactive and bounded."""
+    if env is None:
+        run_env = os.environ.copy()
+        run_env.setdefault("LC_ALL", "C.UTF-8")
+        run_env["GIT_TERMINAL_PROMPT"] = "0"
+    else:
+        run_env = env
+    limit = timeout if timeout is not None else _default_timeout()
 
-    if binary:
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd) if cwd is not None else None,
-            input=input_data,
-            capture_output=True,
-            shell=False,
-            env=run_env,
-            timeout=timeout,
-        )
-        if check and proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise Gemini2OrcaError(f"Command failed (exit {proc.returncode}): {argv[0]}: {err}")
-        return proc
+    if sys.platform == "win32":
+        length = len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2
+        if length > _WINDOWS_MAX_COMMAND_LINE:
+            raise Gemini2OrcaError(
+                f"Command line for '{argv[0]}' is too long for Windows ({length} characters). Shorten the message."
+            )
 
-    proc = subprocess.run(
-        argv,
-        cwd=str(cwd) if cwd is not None else None,
-        input=input_data,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        shell=False,
-        env=run_env,
-        timeout=timeout,
-    )
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd) if cwd is not None else None,
+        "capture_output": True,
+        "shell": False,
+        "env": run_env,
+        "timeout": limit,
+    }
+    if input_data is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["input"] = input_data
+    if not binary:
+        kwargs.update(text=True, encoding="utf-8", errors="replace")
+
+    try:
+        proc = subprocess.run(argv, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise Gemini2OrcaError(
+            f"Command timed out after {limit:g}s: {argv[0]}. "
+            "Check network/credential prompts, or raise GEMINI2ORCA_CMD_TIMEOUT."
+        ) from exc
+    except OSError as exc:
+        raise Gemini2OrcaError(f"Cannot run '{argv[0]}': {exc.strerror or exc}") from exc
+
     if check and proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip()
-        raise Gemini2OrcaError(f"Command failed (exit {proc.returncode}): {argv[0]}: {detail}")
+        raw = proc.stderr.strip() or proc.stdout.strip()
+        detail = raw.decode("utf-8", errors="replace") if binary else raw
+        raise Gemini2OrcaError(
+            f"Command failed (exit {proc.returncode}): {argv[0]}: {safe_display(redact_diagnostics(detail))}"
+        )
+    if binary:
+        return proc
     return RunResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+
+_EMPTY_HOOKS_DIR = ""
+
+# Inherited variables that would silently redirect Git to another repository, index or object store,
+# or change how paths and diffs are interpreted.
+_SCRUBBED_GIT_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIFF_OPTS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_REPLACE_REF_BASE",
+)
+
+
+def _empty_hooks_dir() -> str:
+    """Private empty directory used as core.hooksPath so repository hooks can never run."""
+    global _EMPTY_HOOKS_DIR
+    if not _EMPTY_HOOKS_DIR or not os.path.isdir(_EMPTY_HOOKS_DIR):
+        _EMPTY_HOOKS_DIR = tempfile.mkdtemp(prefix="g2o_nohooks_")
+        atexit.register(shutil.rmtree, _EMPTY_HOOKS_DIR, ignore_errors=True)
+    return _EMPTY_HOOKS_DIR.replace("\\", "/")
+
+
+def git_argv(repo_dir: Path, args: list[str]) -> list[str]:
+    return [
+        "git",
+        "--literal-pathspecs",
+        "-C",
+        str(repo_dir),
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "color.ui=false",
+        "-c",
+        f"core.hooksPath={_empty_hooks_dir()}",
+        *args,
+    ]
+
+
+def git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _SCRUBBED_GIT_ENV}
+    env.setdefault("LC_ALL", "C.UTF-8")
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    # `git replace` would let a scan read a substitute object while push sends the original one.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    if extra:
+        env.update(extra)
+    return env
 
 
 def run_git(
@@ -156,10 +305,20 @@ def run_git(
     check: bool = True,
     binary: bool = False,
     input_data: str | bytes | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
 ) -> Any:
-    argv = ["git", "-C", str(repo_dir), "-c", "core.quotepath=false", *args]
     try:
-        return run_cmd(argv, check=check, binary=binary, input_data=input_data)
+        return run_cmd(
+            git_argv(repo_dir, args),
+            check=check,
+            binary=binary,
+            input_data=input_data,
+            env=git_env(env),
+            timeout=timeout,
+        )
+    except GitError:
+        raise
     except Gemini2OrcaError as exc:
         raise GitError(str(exc)) from exc
 
@@ -185,49 +344,91 @@ def resolve_repo_context(requested_path: str = "") -> RepoContext:
 
 
 def get_current_branch(repo_root: Path) -> str:
-    res = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=True)
-    return res.stdout.strip()
+    """Return the checked-out branch name, or 'HEAD' when detached (never ambiguous with tags)."""
+    res = run_git(repo_root, ["symbolic-ref", "-q", "HEAD"], check=False)
+    ref = res.stdout.strip()
+    if res.returncode == 0 and ref.startswith("refs/heads/"):
+        return ref[len("refs/heads/") :]
+    return "HEAD"
 
 
 def get_head_sha(repo_root: Path) -> str:
-    res = run_git(repo_root, ["rev-parse", "HEAD"], check=True)
+    res = run_git(repo_root, ["rev-parse", "--verify", "HEAD^{commit}"], check=True)
     return res.stdout.strip()
 
 
-def list_git_remotes(repo_root: Path) -> dict[str, dict[str, str]]:
-    """Return {remote_name: {'fetch': url, 'push': url}}."""
-    res = run_git(repo_root, ["remote", "-v"], check=False)
-    remotes: dict[str, dict[str, str]] = {}
+def list_git_remotes(repo_root: Path) -> dict[str, dict[str, Any]]:
+    """Return {name: {'fetch', 'push', 'fetch_urls', 'push_urls'}} with every configured URL preserved."""
+    res = run_git(repo_root, ["remote"], check=False)
+    remotes: dict[str, dict[str, Any]] = {}
     if res.returncode != 0:
         return remotes
-    for line in res.stdout.splitlines():
-        m = re.match(r"^(\S+)\s+(\S+)\s+\((fetch|push)\)$", line.strip())
-        if not m:
+
+    def _urls(name: str, *flags: str) -> list[str]:
+        got = run_git(repo_root, ["remote", "get-url", "--all", *flags, name], check=False)
+        return [u for u in got.stdout.splitlines() if u.strip()] if got.returncode == 0 else []
+
+    for name in res.stdout.splitlines():
+        if not name.strip():
             continue
-        name, url, direction = m.group(1), m.group(2), m.group(3)
-        remotes.setdefault(name, {})[direction] = url
+        fetch_urls = _urls(name)
+        push_urls = _urls(name, "--push")
+        remotes[name] = {
+            "fetch": fetch_urls[0] if fetch_urls else "",
+            "push": push_urls[0] if push_urls else "",
+            "fetch_urls": fetch_urls,
+            "push_urls": push_urls,
+        }
     return remotes
 
 
+def remote_identity(url: str) -> str:
+    """Normalize a remote URL to 'host/path' so https/ssh spellings of one repository compare equal."""
+    slug = parse_github_slug(url)
+    if slug:
+        return f"github.com/{slug.lower()}"
+    cleaned = url.strip()
+
+    def _path(raw: str) -> str:
+        trimmed = raw.replace("\\", "/").rstrip("/")
+        return trimmed[:-4] if trimmed.endswith(".git") else trimmed
+
+    if "://" in cleaned:
+        parts = urlsplit(cleaned)
+        path = _path(unquote(parts.path))
+        if parts.scheme.lower() == "file":
+            return path.lstrip("/") if re.match(r"^/[A-Za-z]:", path) else path
+        return f"{(parts.hostname or '').lower()}/{path.lstrip('/')}"
+    m = re.match(r"^(?:[^@/\s]+@)?([^:/\\\s]{2,}):(.+)$", cleaned)
+    if m:
+        return f"{m.group(1).lower()}/{_path(m.group(2)).lstrip('/')}"
+    return _path(cleaned)
+
+
+def assert_single_verifiable_push_target(mirror: dict[str, Any]) -> None:
+    """Refuse remotes where a push could land somewhere the post-push check does not look."""
+    name = mirror.get("remote", "")
+    push_urls = mirror.get("push_urls") or []
+    if len(push_urls) != 1:
+        raise ConfigError(
+            f"Mirror remote '{name}' must have exactly one push URL (found {len(push_urls)}). "
+            f"Inspect `git remote get-url --all --push {name}` and keep a single target."
+        )
+    fetch_url = mirror.get("fetch_url", "")
+    if remote_identity(fetch_url) != remote_identity(push_urls[0]):
+        raise ConfigError(
+            f"Mirror remote '{name}' fetches from {strip_url_credentials(fetch_url)} but pushes to "
+            f"{strip_url_credentials(push_urls[0])}. Fetch and push must be the same repository."
+        )
+
+
 def strip_url_credentials(url: str) -> str:
-    """Mask embedded user/password/token in any URL before displaying."""
+    """Mask embedded user/password/token (userinfo, query, fragment) in any URL before displaying."""
     if not url:
         return ""
-    if "://" in url:
-        try:
-            parts = urlsplit(url)
-            if parts.username is not None or parts.password is not None:
-                host = parts.hostname or ""
-                if ":" in host and not host.startswith("["):
-                    host = f"[{host}]"
-                netloc = f"***@{host}"
-                if parts.port:
-                    netloc += f":{parts.port}"
-                return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-        except Exception:
-            pass
-    # Handle SCP-style git@host:path or user:pass@host:path
-    return re.sub(r"^([^/\s:@]+):([^/\s@]+)@", "***@", url)
+    # SCP-style user:pass@host:path has no scheme for redact_diagnostics to anchor on.
+    masked = url if "://" in url else re.sub(r"^([^/\s:@]+):([^/\s@]+)@", "***@", url)
+    return redact_diagnostics(masked)
 
 
 def parse_github_slug(url: str) -> str:
@@ -237,7 +438,7 @@ def parse_github_slug(url: str) -> str:
     cleaned = url.strip().rstrip("/")
     # HTTPS or SSH URL with scheme
     m = re.match(
-        r"^(?:https?|ssh)://(?:[^/\s@]+@)?github\.com(?::\d+)?/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$",
+        r"^(?:https?|ssh)://(?:[^/\s@]+@)?(?:ssh\.|www\.)?github\.com(?::\d+)?/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$",
         cleaned,
         re.IGNORECASE,
     )
@@ -257,7 +458,7 @@ def parse_github_slug(url: str) -> str:
 def discover_mirror_remote(
     repo_root: Path,
     preferred_remote: str = "",
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Discover mirror remote strictly without silently picking unrelated remotes like 'upstream'.
 
     Rules:
@@ -270,16 +471,17 @@ def discover_mirror_remote(
     if not remotes:
         return {"remote": "", "slug": "", "fetch_url": "", "push_url": "", "mode": "local_only"}
 
-    def _entry(name: str, mode: str) -> dict[str, str]:
+    def _entry(name: str, mode: str) -> dict[str, Any]:
         urls = remotes[name]
         fetch_url = urls.get("fetch", "")
-        push_url = urls.get("push", fetch_url)
+        push_url = urls.get("push") or fetch_url
         slug = parse_github_slug(push_url) or parse_github_slug(fetch_url)
         return {
             "remote": name,
             "slug": slug,
             "fetch_url": fetch_url,
             "push_url": push_url,
+            "push_urls": urls.get("push_urls") or [],
             "mode": mode,
         }
 
@@ -314,9 +516,8 @@ def discover_mirror_remote(
 def _read_json_strict(path: Path) -> dict[str, Any]:
     """Parse JSON config strictly; fail-closed on syntax error or non-object root."""
     try:
-        raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except Exception as exc:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
         raise ConfigError(
             f"FAIL-CLOSED: Cannot parse config file '{path}': {exc}. "
             "Fix JSON syntax before running outbound or sync operations."
@@ -345,6 +546,23 @@ def _validate_regex_list(items: Any, field_name: str, source_path: Path) -> list
     return out
 
 
+_STRING_CONFIG_KEYS = frozenset({
+    "orca_env", "orca_repo", "github_repo", "agent", "label",
+    "mirror_remote", "github_remote", "mirror_branch",
+    "local_branch", "base_branch", "mirror_base_branch", "github_branch",
+    "mirror_git_name", "mirror_git_email",
+    "dispatch_extra_instructions", "approve_extra_instructions",
+})
+
+
+def _validate_watch_paths(value: Any, source_path: Path) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"FAIL-CLOSED: 'watch_paths' in '{source_path}' must be a JSON object of label -> regex.")
+    for label, pattern in value.items():
+        _validate_regex_list([pattern], f"watch_paths.{label}", source_path)
+    return dict(value)
+
+
 def load_config(git_common_dir: Path) -> LoadedConfig:
     """Load global and project local configs with strict fail-closed validation."""
     global_path = Path.home() / ".gemini" / "config" / "gemini2orca.local.json"
@@ -369,13 +587,25 @@ def load_config(git_common_dir: Path) -> LoadedConfig:
             if not isinstance(verify_obj, dict):
                 raise ConfigError(f"FAIL-CLOSED: 'verify' in '{path}' must be a JSON object.")
             for k, v in verify_obj.items():
+                if isinstance(v, (dict, list)):
+                    raise ConfigError(f"FAIL-CLOSED: 'verify.{k}' in '{path}' must be a string.")
                 if v is not None and str(v).strip():
                     cfg.verify[str(k)] = str(v).strip()
 
         for k, v in data.items():
             if k in ("extra_redact_patterns", "extra_blocked_paths", "allow_redact_paths", "verify"):
                 continue
-            if v is not None and (not isinstance(v, str) or v.strip()):
+            if v is None:
+                continue
+            if k == "enable_gitleaks" and not isinstance(v, bool):
+                raise ConfigError(
+                    f"FAIL-CLOSED: 'enable_gitleaks' in '{path}' must be a JSON boolean (true/false), not {json.dumps(v)}."
+                )
+            if k == "watch_paths":
+                v = _validate_watch_paths(v, path)
+            if k in _STRING_CONFIG_KEYS and not isinstance(v, str):
+                raise ConfigError(f"FAIL-CLOSED: '{k}' in '{path}' must be a JSON string.")
+            if not isinstance(v, str) or v.strip():
                 cfg.merged[k] = v.strip() if isinstance(v, str) else v
 
     return cfg
@@ -389,13 +619,35 @@ def atomic_write_json(path: Path, data: Any) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
-        except Exception:
+        except OSError:
             pass
         raise
+
+
+PREVIEW_FILE_NAME = "gemini2orca-preview.json"
+
+
+def read_json_record(path: Path, label: str) -> dict[str, Any] | None:
+    """Read a tool-owned JSON object; None when absent, ConfigError when unreadable or corrupt."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"FAIL-CLOSED: Cannot parse {label} '{path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"FAIL-CLOSED: {label} '{path}' must be a JSON object.")
+    return data
+
+
+def read_preview_state(git_dir: Path) -> dict[str, Any] | None:
+    return read_json_record(git_dir / PREVIEW_FILE_NAME, "preview transaction")
 
 
 def validate_safe_token(value: str, field_name: str, pattern: str) -> str:
@@ -423,6 +675,31 @@ def validate_branch_name(branch: str, field_name: str = "branch") -> str:
 
 def validate_sha(sha: str, field_name: str = "sha") -> str:
     return validate_safe_token(sha, field_name, r"[0-9a-fA-F]{7,40}").lower()
+
+
+def resolve_full_sha(sha: str, repo_root: Path, field_name: str = "sha") -> str:
+    """Return a full commit SHA; abbreviations are accepted only if they resolve in the local repo."""
+    val = validate_sha(sha, field_name)
+    if len(val) == 40:
+        return val
+    res = run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{val}^{{commit}}"], check=False)
+    full = res.stdout.strip().lower()
+    if res.returncode != 0 or len(full) != 40 or not full.startswith(val):
+        raise ConfigError(
+            f"Invalid {field_name}: '{val}' is abbreviated and does not resolve to exactly one local commit. "
+            "Pass the full 40-character SHA."
+        )
+    return full
+
+
+def validate_cli_value(value: str, field_name: str, *, max_len: int = 200) -> str:
+    """Validate free-form values handed to external CLIs so they can never be parsed as options."""
+    val = (value or "").strip()
+    if not val or val.startswith("-") or len(val) > max_len or any(ord(ch) < 32 for ch in val):
+        raise ConfigError(
+            f"Invalid {field_name}: {safe_display(val)!r} (must be non-empty, single-line and not start with '-')."
+        )
+    return val
 
 
 def validate_session_id(session: str) -> str:
@@ -454,6 +731,7 @@ def resolve_orca_exe() -> str | None:
         candidates.append(Path.home() / ".local" / "bin" / "orca.exe")
     elif sys.platform == "darwin":
         candidates.extend([
+            Path.home() / ".config" / "orca" / "cli" / "bin" / "orca",
             Path("/Applications/Orca.app/Contents/Resources/bin/orca"),
             Path("/usr/local/bin/orca"),
             Path("/opt/homebrew/bin/orca"),
@@ -461,6 +739,7 @@ def resolve_orca_exe() -> str | None:
         ])
     else:
         candidates.extend([
+            Path.home() / ".config" / "orca" / "cli" / "bin" / "orca",
             Path.home() / ".local" / "bin" / "orca",
             Path("/usr/local/bin/orca"),
             Path("/usr/bin/orca"),
@@ -492,49 +771,125 @@ def resolve_gh_exe() -> str | None:
     return None
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        # os.kill(pid, 0) would deliver CTRL_C_EVENT on Windows, so query the process handle instead.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: exists but not ours
+        try:
+            code = ctypes.c_ulong()
+            return not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 class RepoLock:
-    """Simple cross-platform exclusive lockfile inside git_common_dir."""
+    """Exclusive lockfile in git_common_dir, owned by a random token and bound to a live PID."""
+
+    _held_tokens: set[str] = set()
 
     def __init__(self, git_common_dir: Path, name: str = "gemini2orca.lock", stale_seconds: int = 1800) -> None:
         self.lock_path = git_common_dir / name
         self.stale_seconds = stale_seconds
-        self._acquired = False
+        self.token = ""
 
     def __enter__(self) -> "RepoLock":
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        for attempt in range(2):
-            try:
-                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump({"pid": os.getpid(), "created_at": time.time()}, fh)
-                self._acquired = True
-                return self
-            except FileExistsError:
-                if attempt == 0 and self._is_stale():
-                    try:
-                        self.lock_path.unlink(missing_ok=True)
-                        continue
-                    except Exception:
-                        pass
+        if not self._try_create(self.lock_path):
+            if not (self._break_stale_lock() and self._try_create(self.lock_path)):
+                owner = self._read_owner() or {}
                 raise Gemini2OrcaError(
-                    f"Another Gemini2Orca operation holds lock '{self.lock_path}'. "
-                    "Wait for it to finish or remove the stale lock file if no process is running."
+                    f"Another Gemini2Orca operation holds lock '{self.lock_path}' "
+                    f"(pid={owner.get('pid', 'unknown')}, host={owner.get('host', 'unknown')}). "
+                    "Wait for it to finish, or delete the lock file only after confirming that process is gone."
                 )
         return self
 
-    def _is_stale(self) -> bool:
+    def _try_create(self, path: Path) -> bool:
         try:
-            st = self.lock_path.stat()
-            if (time.time() - st.st_mtime) > self.stale_seconds:
-                return True
-        except Exception:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
             return False
-        return False
+        except PermissionError:
+            if sys.platform == "win32" and os.path.lexists(path):  # pending delete by the previous owner
+                return False
+            raise
+        token = secrets.token_hex(16)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(
+                {"pid": os.getpid(), "host": socket.gethostname(), "token": token, "created_at": time.time()}, fh
+            )
+        if path == self.lock_path:
+            self.token = token
+            RepoLock._held_tokens.add(token)
+        return True
+
+    def _read_owner(self) -> dict[str, Any] | None:
+        try:
+            data = json.loads(self.lock_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _is_stale(self) -> bool:
+        owner = self._read_owner()
+        pid = owner.get("pid") if owner else None
+        if isinstance(pid, int) and owner.get("host", socket.gethostname()) == socket.gethostname():
+            if pid == os.getpid():
+                # Same PID but a token we never issued: left behind by a dead process whose PID we reuse.
+                return owner.get("token") not in RepoLock._held_tokens
+            return not _pid_alive(pid)
+        # Unreadable or foreign-host lock: liveness is unknowable, fall back to age.
+        try:
+            return (time.time() - self.lock_path.stat().st_mtime) > self.stale_seconds
+        except OSError:
+            return False
+
+    def _break_stale_lock(self) -> bool:
+        """Remove a dead owner's lock. A second exclusive file serializes competing takeovers."""
+        if not os.path.lexists(self.lock_path):
+            return True
+        if not self._is_stale():
+            return False
+        breaker = self.lock_path.with_name(self.lock_path.name + ".takeover")
+        if not self._try_create(breaker):
+            raise Gemini2OrcaError(
+                f"Another process is recovering the stale lock '{self.lock_path}'. Retry; if this persists, delete '{breaker}'."
+            )
+        try:
+            if os.path.lexists(self.lock_path) and not self._is_stale():
+                return False
+            self.lock_path.unlink(missing_ok=True)
+            return True
+        finally:
+            breaker.unlink(missing_ok=True)
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if self._acquired:
+        if not self.token:
+            return
+        owner = self._read_owner()
+        if owner and owner.get("token") == self.token:
             try:
                 self.lock_path.unlink(missing_ok=True)
-            except Exception:
-                pass
-            self._acquired = False
+            except OSError as err:
+                print(f"[WARN] Could not remove lock '{self.lock_path}': {err}", file=sys.stderr)
+        else:
+            print(f"[WARN] Lock '{self.lock_path}' is no longer owned by this process; left untouched.", file=sys.stderr)
+        RepoLock._held_tokens.discard(self.token)
+        self.token = ""

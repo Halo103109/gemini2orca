@@ -1,7 +1,7 @@
 {
   "name": "gemini2orca",
   "displayName": "Gemini2Orca",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "跨平台（Windows / macOS / Linux）把远程 Orca 写代码与本地 Antigravity 真机验证接在一起，纯 Python 3 零依赖复用本机登录态，提供事务式特性分支预览、SHA 绑定放行与双端脱敏同步。启用后打开本地项目，输入 /orca-loop <任务描述> 或用自然语言即可跑完整闭环，也可按需单步触发。",
   "repository": "https://github.com/Halo103109/gemini2orca",
   "logo": "assets/logo.svg",

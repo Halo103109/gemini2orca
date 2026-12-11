@@ -30,7 +30,7 @@ def _git(cwd: Path, *args: str, check: bool = True, input_bytes: bytes | None = 
 
 def _run_sync(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-I", str(SYNC_SCRIPT), *args, "--repo-path", str(repo)],
+        [sys.executable, "-I", "-B", str(SYNC_SCRIPT), *args, "--repo-path", str(repo)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -77,6 +77,7 @@ class TestSyncMirrorDualRemote(unittest.TestCase):
         (self.local / "keys" / "cert.PEM").write_text("fake cert\n", encoding="utf-8")
         (self.local / "scripts").mkdir()
         (self.local / "scripts" / "run.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        (self.local / "scripts" / "run.sh").chmod(0o755)
         (self.local / "ignored_tracked.txt").write_text("tracked despite gitignore\n", encoding="utf-8")
 
         _git(self.local, "add", ".gitignore", "app.py", "to_delete.txt", "scripts/run.sh", "keys/cert.PEM")

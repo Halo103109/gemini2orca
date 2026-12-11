@@ -10,10 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = PLUGIN_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+import fixtures  # noqa: F401  (hermetic HOME/Git environment and scripts/ on sys.path)
 
 import orca_handoff  # noqa: E402
 from common import RunResult  # noqa: E402
