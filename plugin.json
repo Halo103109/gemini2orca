@@ -1,13 +1,13 @@
 {
   "name": "gemini2orca",
   "displayName": "Gemini2Orca",
-  "version": "0.2.0",
-  "description": "把远程 Orca 写代码与本地 Antigravity 真机测试接在一起，并自动复用本机登录态与脱敏同步双端仓库。启用后打开本地项目，直接输入 /orca-loop <任务描述> 或用自然语言让 Antigravity 跑完整闭环（派单 → 盯进度 → 本地实机复测 → 放行合并与双端同步），也可按需单步触发。",
+  "version": "1.0.0",
+  "description": "跨平台（Windows / macOS / Linux）把远程 Orca 写代码与本地 Antigravity 真机验证接在一起，纯 Python 3 零依赖复用本机登录态，提供事务式特性分支预览、SHA 绑定放行与双端脱敏同步。启用后打开本地项目，输入 /orca-loop <任务描述> 或用自然语言即可跑完整闭环，也可按需单步触发。",
   "repository": "https://github.com/Halo103109/gemini2orca",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/orca-loop 把当前定位的问题脱敏派给远程 Orca 开发，完成后拉回本地真机复测，通过后放行合并并同步双端",
+    "/orca-loop 把当前定位的问题脱敏派给远程 Orca 开发，完成后拉回本地真机复测，通过后放行合并并同步代码",
     "检查本机 gemini2orca 联动环境与登录态是否就绪",
-    "把远程 Orca 特性分支拉回本地真实环境复测，没问题就放行合并并同步双端"
+    "把远程 Orca 特性分支拉回本地真实环境复测，没问题就放行合并并拉齐代码"
   ]
 }

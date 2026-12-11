@@ -2,78 +2,80 @@
 name: handoff-orca
 description: >-
   Single-step remote Orca CLI operations ONLY (单步 Orca 交互：环境体检 doctor /
-  单独派单 dispatch / 查状态 status / 读会话 read / 单独打回 reply / 单独放行 approve).
+  单独派单 dispatch / 查状态 status / 读会话 read / 单独打回 reply / SHA 绑定放行 approve).
   Do NOT use this when the user asks for the full end-to-end automated dev/verify/sync
   loop — use orca-loop for that.
 ---
 
 # Gemini2Orca：单步远程 Orca 派单与交互（handoff-orca）
 
-本技能用于单独执行某一步 Orca 远程交互（体检、派单、查进度、读回复、打回或放行）。如需从派单到实机验收同步一次跑完，请改用 `orca-loop` 技能。
+本技能用于单独执行某一步 Orca 远程交互。如需从派单到实机验收与同步一次跑完，请改用 `orca-loop` 技能。
 
-### 标准脚本入口
+### 跨平台脚本入口（宿主机受信任 Python 3 + `-I`）
 
-默认全局安装路径（若装在项目 `.agents/plugins/gemini2orca/`，请替换为对应目录；执行前切换到目标项目根目录，或传 `-RepoPath <项目目录>`）：
+- **Windows**：`py -3 -I "$env:USERPROFILE\.gemini\config\plugins\gemini2orca\scripts\orca_handoff.py"`
+- **macOS / Linux**：`python3 -I "$HOME/.gemini/config/plugins/gemini2orca/scripts/orca_handoff.py"`
 
-```powershell
-$Handoff = "$env:USERPROFILE\.gemini\config\plugins\gemini2orca\skills\handoff-orca\scripts\orca_handoff.cmd"
-```
-
-> 脚本自动复用本机 Orca Desktop CLI（`orca.exe`）、Git 凭据与 `gh` CLI 密钥环登录态，自动识别仓库模式（双远端 / 单 GitHub 仓）、当前分支、镜像仓库 Slug、远程 Orca 环境与匹配目标仓。如需覆盖参数，可在 `~/.gemini/config/gemini2orca.local.json` 或 `<项目>/.git/gemini2orca.local.json` 中配置。
+（下文简写为 `<handoff>`；在目标项目根目录执行，或加 `--repo-path <目录>`。配置解析严格 fail-closed，JSON 或正则语法错误会立即中止。）
 
 ---
 
-## 0. 环境与登录态体检（doctor）
+## 1. 环境与登录态体检（doctor）
 
-```powershell
-& $Handoff doctor
+```text
+<handoff> doctor
+<handoff> doctor --json
 ```
 
-一键输出仓库路径、双远端/单仓模式、当前分支、镜像地址、本机 Orca 客户端可用性、自动匹配的远程环境与目标仓，以及 `gh` 登录状态。
+检查受信任宿主机 Python、Git、仓库模式（双远端 / 单 GitHub 仓）、脱敏后的远端 URL、本地分支与镜像基准分支、Orca 客户端与唯一匹配的远端环境/仓库、GitHub CLI 登录态及仓库可见性（PUBLIC 仓库会给出提醒），以及可选 `verify` 配置。
 
 ---
 
-## 1. 脱敏红线与自主权边界
+## 2. 派单（只走特性分支，内置脱敏门禁）
 
-1. **强制脱敏（绝不绕过）**：
-   - 发往远端 Issue 与 Orca 的全部内容**禁止**包含：私网 IP（`10.*`、`172.16-31.*`、`192.168.*`）、`.env` 键值、私钥或加密密文、账号密码、私网 Git SSH 地址、私有 `.whl` 包名或真实业务数据；
-   - 只写代码路径、脱敏后的现象与复现步骤、DOM/接口结构化表现、预期行为与单元测试验收条件。
-2. **何时直接派单 vs 何时先向用户确认**：
-   - **可直接派单**：本地测出明确的交互/样式/纯逻辑缺陷或单测问题，脱敏清晰且不改库表/不放宽鉴权；
-   - **必须先展示脱敏摘要并等用户确认后再发**：可能含敏感上下文、涉及新建/修改数据库表字段、调整安全鉴权、方案变更或同时并发拉起多个远程任务（同一远程环境建议并发不超过 2 个）。
+1. 先整理 4 段脱敏工单（现象与复现步骤、相关文件、验收标准、边界提醒）保存到临时 UTF-8 文件。涉及改库表、改鉴权或大范围重构时先请用户确认。
+2. 先干跑过脱敏与 Orca 预检（确认 Orca 与远端仓就绪后再建 Issue，不会产生孤儿 Issue），再正式派单：
+   ```text
+   <handoff> dispatch --title "<简明标题>" --body-file "<脱敏工单路径>" --dry-run
+   <handoff> dispatch --title "<简明标题>" --body-file "<脱敏工单路径>"
+   ```
+   - 默认以 `--surface chat` 启动，确保后续可用 `reply`/`approve` 交互（若远端回退到 terminal，脚本会在 stderr 告警并给出 terminal handle）；
+   - 不需要建 GitHub Issue 或未登录 `gh` 时加 `--no-issue`；只建 Issue 加 `--issue-only`；支持 `--agent` / `--model` / `--effort` / `--mirror-base-branch` / `--retry-launch`。
 
 ---
 
-## 2. 常用单步命令
+## 3. 查进度与读会话
 
-### 派单（只走特性分支）
-先整理 4 段脱敏工单（现象与复现步骤、相关文件、验收标准、边界提醒）保存到临时 UTF-8 文件，干跑过脱敏门禁后再派单：
-
-```powershell
-& $Handoff dispatch -Title "<简明标题>" -BodyFile "<脱敏工单路径>" -DryRun
-& $Handoff dispatch -Title "<简明标题>" -BodyFile "<脱敏工单路径>"
-```
-- 本机未登录 `gh` CLI 或不需建 Issue：加 `-NoIssue`；
-- 只建 Issue 暂不启动远程代理：加 `-IssueOnly`。
-
-### 查进度与读回复
-```powershell
-& $Handoff status
-& $Handoff read -Session orca_session_id:<uuid> -Limit 10
+```text
+<handoff> status
+<handoff> read --session orca_session_id:<uuid> --limit 10
+<handoff> read --session orca_session_id:<uuid> --limit 10 --json
 ```
 
-### 打回重修（支持长文本 `-MessageFile`）
-复测不通过时，绝不放行合并；简短反馈可用 `-Message`，多行/带代码块的复测报告优先用 `-MessageFile` 避免 Windows 终端转义问题：
+> `read` 未返回状态时表示状态未知，不可直接视为已完成。
 
-```powershell
-& $Handoff reply -Session orca_session_id:<uuid> -Message "<简短脱敏反馈>"
-& $Handoff reply -Session orca_session_id:<uuid> -MessageFile "<脱敏复测报告路径>"
+---
+
+## 4. 打回重修（reply）
+
+复测未通过时，先用 `sync_mirror.py discard` 清理本地试跑改动，再将脱敏复测报告写入临时 UTF-8 文件发送（底层使用 `--id=` 与 `--text=`，支持多行文本与 `---` 开头的内容，超过 30,000 字符会拒绝发送以免撑爆上下文）：
+
+```text
+<handoff> reply --session orca_session_id:<uuid> --message-file "<脱敏复测报告路径>"
 ```
 
-### 放行合并与关单（支持 `-MessageFile`）
-本地实机验收全部通过后，回发放行指令让 Orca 合并特性分支至基准分支、清理远端特性分支并关闭 Issue：
+---
 
-```powershell
-& $Handoff approve -Session orca_session_id:<uuid> -IssueNumber <N> -Message "<简短脱敏验收证据>"
-& $Handoff approve -Session orca_session_id:<uuid> -IssueNumber <N> -MessageFile "<脱敏验收证据路径>"
+## 5. SHA 绑定放行合并（approve）
+
+本地真机复测全部通过后，**必须**绑定已验收的特性分支 commit SHA（防止审批到远程未验证的新推送）并提供非空脱敏验收证据：
+
+```text
+# 推荐：直接从当前活动预览事务读取 verified_sha / base_sha
+<handoff> approve --session orca_session_id:<uuid> --from-preview --issue <N> --message-file "<脱敏验收证据路径>"
+
+# 或显式传入已验证的 SHA
+<handoff> approve --session orca_session_id:<uuid> --verified-sha <commit_sha> --issue <N> --message-file "<脱敏验收证据路径>"
 ```
+
+远程 Orca 收到指令后会先核对 `git rev-parse HEAD == <verified_sha>`，一致才合并到基准分支、清理远端特性分支并关闭 Issue。
