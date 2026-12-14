@@ -19,6 +19,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,10 @@ class LoadedConfig:
     project_path: Path
     global_loaded: bool = False
     project_loaded: bool = False
+    # Where global_path came from: "env" (GEMINI2ORCA_CONFIG), "user-config", "legacy-gemini" or "default".
+    global_source: str = "default"
+    # True when the project config set `replace_allow_redact_paths` and dropped the inherited global list.
+    allow_redact_paths_replaced: bool = False
     merged: dict[str, Any] = field(default_factory=dict)
     extra_redact_patterns: list[str] = field(default_factory=list)
     extra_blocked_paths: list[str] = field(default_factory=list)
@@ -97,6 +102,16 @@ def _path_is_inside(path: Path, root: Path) -> bool:
         return False
 
 
+def is_python_isolated() -> bool:
+    """True when the interpreter was started with `-I` (no user site, no PYTHON* variables, no script dir)."""
+    return bool(sys.flags.isolated)
+
+
+def is_repo_python_override_enabled() -> bool:
+    """True when GEMINI2ORCA_ALLOW_REPO_PYTHON=1 disables the repository-interpreter guard."""
+    return os.environ.get("GEMINI2ORCA_ALLOW_REPO_PYTHON") == "1"
+
+
 def ensure_trusted_python(repo_root: Path) -> None:
     """Refuse to run bridge scripts with an interpreter or virtualenv located inside the target repo.
 
@@ -105,7 +120,7 @@ def ensure_trusted_python(repo_root: Path) -> None:
     `site`/`.pth` code in a virtualenv runs before this function can. The real trust boundary is the
     caller starting the script with the host Python in isolated mode (`-I`).
     """
-    if os.environ.get("GEMINI2ORCA_ALLOW_REPO_PYTHON") == "1":
+    if is_repo_python_override_enabled():
         return
     root = repo_root.resolve()
     for raw in (sys.executable, sys.prefix, sys.exec_prefix):
@@ -147,12 +162,43 @@ def redact_diagnostics(text: str) -> str:
     return _DIAGNOSTIC_TOKEN_RE.sub("***", out)
 
 
+_TERMINAL_ACTIVE_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
+
+
 def safe_display(text: str) -> str:
-    """Escape terminal control and bidi characters in untrusted remote text (keeps tab and newline)."""
+    """Escape terminal control and bidi characters in untrusted remote text (keeps tab and newline).
+
+    For human-readable output only: the `\\xNN` escapes it produces are not valid JSON. Machine-readable
+    output goes through `safe_json_dumps` instead.
+    """
     return "".join(
         ch
-        if ch in "\t\n" or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        if ch in "\t\n" or unicodedata.category(ch) not in _TERMINAL_ACTIVE_CATEGORIES
         else (f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        for ch in text
+    )
+
+
+def _json_escape_char(ch: str) -> str:
+    code = ord(ch)
+    if code <= 0xFFFF:
+        return f"\\u{code:04x}"
+    code -= 0x10000
+    return f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}"
+
+
+def safe_json_dumps(data: Any, *, indent: int | None = 2) -> str:
+    """Serialize JSON for a terminal: valid JSON, readable CJK, no terminal-active characters.
+
+    json.dumps already escapes C0 controls; C1 controls (e.g. U+0085), bidi/format characters and line or
+    paragraph separators are escaped as JSON `\\uXXXX` sequences, which keeps the document parseable.
+    Outside strings JSON only uses ASCII, so the replacement can never touch structure.
+    """
+    text = json.dumps(data, ensure_ascii=False, indent=indent)
+    return "".join(
+        _json_escape_char(ch)
+        if ch == "\x7f" or (not ch.isascii() and unicodedata.category(ch) in _TERMINAL_ACTIVE_CATEGORIES)
+        else ch
         for ch in text
     )
 
@@ -189,6 +235,13 @@ def run_cmd(
     timeout: float | None = None,
 ) -> Any:
     """Run an external command directly via argv list (never shell=True), non-interactive and bounded."""
+    for index, arg in enumerate(argv):
+        if "\x00" in str(arg):
+            name = safe_display(str(argv[0])) if argv else "<empty>"
+            raise ConfigError(
+                f"Argument #{index} for '{name}' contains a NUL byte, which no operating system can pass to a "
+                "program. Remove the NUL character from the input (file names, messages or configuration)."
+            )
     if env is None:
         run_env = os.environ.copy()
         run_env.setdefault("LC_ALL", "C.UTF-8")
@@ -283,6 +336,9 @@ def git_argv(repo_dir: Path, args: list[str]) -> list[str]:
         "color.ui=false",
         "-c",
         f"core.hooksPath={_empty_hooks_dir()}",
+        # A repository-configured fsmonitor hook is an arbitrary program that status/diff would start.
+        "-c",
+        "core.fsmonitor=false",
         *args,
     ]
 
@@ -382,27 +438,58 @@ def list_git_remotes(repo_root: Path) -> dict[str, dict[str, Any]]:
     return remotes
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git+ssh": 22, "ssh+git": 22, "git": 9418}
+
+
+def _local_repo_identity(raw: str) -> str:
+    """Identity of a local repository path: the real directory Git would open.
+
+    `.git` is not stripped textually: `/x/app` and `/x/app.git` are different repositories unless Git would
+    resolve the first one to the second (it tries `<path>.git` only when `<path>` does not exist).
+    """
+    path = os.path.expanduser(raw)
+    if not os.path.exists(path) and os.path.exists(path + ".git"):
+        path += ".git"
+    resolved = os.path.realpath(path).replace("\\", "/").rstrip("/") or "/"
+    return os.path.normcase(resolved) if sys.platform == "win32" else resolved
+
+
 def remote_identity(url: str) -> str:
-    """Normalize a remote URL to 'host/path' so https/ssh spellings of one repository compare equal."""
+    """Normalize a remote URL so https/ssh spellings of one repository compare equal.
+
+    GitHub URLs become 'github.com/owner/repo'. Other network URLs become 'host[:port]/path' with a
+    trailing `.git` removed and the scheme's default port dropped (a non-default port names another
+    service). Local paths and file:// URLs compare by their real directory.
+    """
     slug = parse_github_slug(url)
     if slug:
         return f"github.com/{slug.lower()}"
     cleaned = url.strip()
 
-    def _path(raw: str) -> str:
+    def _net_path(raw: str) -> str:
         trimmed = raw.replace("\\", "/").rstrip("/")
         return trimmed[:-4] if trimmed.endswith(".git") else trimmed
 
     if "://" in cleaned:
         parts = urlsplit(cleaned)
-        path = _path(unquote(parts.path))
-        if parts.scheme.lower() == "file":
-            return path.lstrip("/") if re.match(r"^/[A-Za-z]:", path) else path
-        return f"{(parts.hostname or '').lower()}/{path.lstrip('/')}"
+        scheme = parts.scheme.lower()
+        if scheme == "file":
+            path = unquote(parts.path)
+            if re.match(r"^/[A-Za-z]:", path):
+                path = path[1:]
+            return _local_repo_identity(path)
+        try:
+            port = parts.port
+            host = (parts.hostname or "").lower()
+        except ValueError:  # malformed port: keep it verbatim so it never equals a well-formed URL
+            port, host = None, parts.netloc.rpartition("@")[2].lower()
+        if port is not None and port != _DEFAULT_PORTS.get(scheme):
+            host = f"{host}:{port}"
+        return f"{host}/{_net_path(unquote(parts.path)).lstrip('/')}"
     m = re.match(r"^(?:[^@/\s]+@)?([^:/\\\s]{2,}):(.+)$", cleaned)
     if m:
-        return f"{m.group(1).lower()}/{_path(m.group(2)).lstrip('/')}"
-    return _path(cleaned)
+        return f"{m.group(1).lower()}/{_net_path(m.group(2)).lstrip('/')}"
+    return _local_repo_identity(cleaned)
 
 
 def assert_single_verifiable_push_target(mirror: dict[str, Any]) -> None:
@@ -513,10 +600,174 @@ def discover_mirror_remote(
     }
 
 
-def _read_json_strict(path: Path) -> dict[str, Any]:
-    """Parse JSON config strictly; fail-closed on syntax error or non-object root."""
+SYNC_STATE_FILE_NAME = "github-sync-state.json"
+
+# Values of the `*_source` fields of SyncTargets.
+SOURCE_CLI, SOURCE_CONFIG, SOURCE_SYNC_STATE, SOURCE_DEFAULT = "cli", "config", "sync-state", "default"
+
+
+@dataclass
+class SyncTargets:
+    """Mirror remote, local branch and mirror base branch, each with where its value came from."""
+
+    mirror: dict[str, Any]
+    local_branch: str
+    local_branch_source: str
+    mirror_base_branch: str
+    mirror_base_branch_source: str
+    mirror_remote_source: str
+    # Human-readable origin of a "default" value, e.g. "remote HEAD (github/HEAD)" or "local branch".
+    mirror_base_branch_detail: str = ""
+    state: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def mirror_remote(self) -> str:
+        return str(self.mirror.get("remote") or "")
+
+
+def read_sync_state(git_common_dir: Path) -> dict[str, Any]:
+    """The anchors sync_mirror.py keeps in <git-common-dir>/github-sync-state.json ({} when absent)."""
+    return read_json_record(git_common_dir / SYNC_STATE_FILE_NAME, "sync state") or {}
+
+
+def remote_head_branch(repo_root: Path, remote: str) -> str:
+    """Default branch recorded locally for `remote` (refs/remotes/<remote>/HEAD); '' when unknown. Offline."""
+    if not remote:
+        return ""
+    res = run_git(repo_root, ["symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD"], check=False)
+    prefix = f"refs/remotes/{remote}/"
+    ref = res.stdout.strip()
+    if res.returncode != 0 or not ref.startswith(prefix):
+        return ""
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return validate_branch_name(ref[len(prefix) :], "remote HEAD branch")
+    except ConfigError:
+        return ""
+
+
+def _first_with_source(*candidates: tuple[Any, str]) -> tuple[str, str]:
+    for value, source in candidates:
+        if value is not None and str(value).strip():
+            return str(value).strip(), source
+    return "", SOURCE_DEFAULT
+
+
+def resolve_sync_targets(
+    repo: RepoContext,
+    cfg: LoadedConfig,
+    *,
+    cli_remote: str = "",
+    cli_local_branch: str = "",
+    cli_base_branch: str = "",
+    current_branch: str | None = None,
+    state: dict[str, Any] | None = None,
+    strict_state_remote: bool = False,
+) -> SyncTargets:
+    """Resolve where feature branches start, identically for orca_handoff.py and sync_mirror.py.
+
+    Priority for each value: CLI > config > github-sync-state.json > default. The recorded base branch is
+    used only when the state was written for the same mirror remote. The default base branch is the
+    remote's recorded HEAD (refs/remotes/<remote>/HEAD, no network access), then the local branch, whose
+    own default is the current branch.
+    """
+    state = read_sync_state(repo.git_common_dir) if state is None else state
+    if current_branch is None:
+        current_branch = get_current_branch(repo.repo_root)
+
+    preferred, remote_source = _first_with_source(
+        (cli_remote, SOURCE_CLI),
+        (cfg.merged.get("mirror_remote"), SOURCE_CONFIG),
+        (cfg.merged.get("github_remote"), SOURCE_CONFIG),
+        (state.get("github_remote"), SOURCE_SYNC_STATE),
+    )
+    try:
+        mirror = discover_mirror_remote(repo.repo_root, preferred)
+    except ConfigError:
+        if remote_source != SOURCE_SYNC_STATE or strict_state_remote:
+            raise
+        # The remote recorded by an earlier sync was removed or renamed: rediscover instead of failing.
+        preferred, remote_source = "", SOURCE_DEFAULT
+        mirror = discover_mirror_remote(repo.repo_root, "")
+    if not preferred:
+        remote_source = SOURCE_DEFAULT
+    remote = str(mirror.get("remote") or "")
+
+    local_branch, local_source = _first_with_source(
+        (cli_local_branch, SOURCE_CLI),
+        (cfg.merged.get("local_branch"), SOURCE_CONFIG),
+        (cfg.merged.get("base_branch"), SOURCE_CONFIG),
+        (state.get("gitlab_branch"), SOURCE_SYNC_STATE),
+        ("" if current_branch == "HEAD" else current_branch, SOURCE_DEFAULT),
+        ("main", SOURCE_DEFAULT),
+    )
+    local_branch = validate_branch_name(local_branch, "local_branch")
+
+    state_matches = bool(remote) and str(state.get("github_remote") or "").strip() == remote
+    head_branch = remote_head_branch(repo.repo_root, remote)
+    base, base_source = _first_with_source(
+        (cli_base_branch, SOURCE_CLI),
+        (cfg.merged.get("mirror_base_branch"), SOURCE_CONFIG),
+        (cfg.merged.get("github_branch"), SOURCE_CONFIG),
+        (cfg.merged.get("base_branch"), SOURCE_CONFIG),
+        (state.get("github_branch") if state_matches else "", SOURCE_SYNC_STATE),
+    )
+    detail = ""
+    if not base:
+        base, base_source = (head_branch or local_branch), SOURCE_DEFAULT
+        detail = f"remote HEAD ({remote}/HEAD)" if head_branch else "local branch"
+    return SyncTargets(
+        mirror=mirror,
+        local_branch=local_branch,
+        local_branch_source=local_source,
+        mirror_base_branch=validate_branch_name(base, "mirror_base_branch"),
+        mirror_base_branch_source=base_source,
+        mirror_remote_source=remote_source,
+        mirror_base_branch_detail=detail,
+        state=state,
+    )
+
+
+def ls_remote_branch(repo_root: Path, target: str, branch: str) -> str:
+    """Tip of refs/heads/<branch> on `target` (remote name or URL); '' when the remote answers without it.
+
+    Raises GitError when the remote cannot be reached, so "missing" and "unknown" are never confused.
+    """
+    ref = f"refs/heads/{validate_branch_name(branch)}"
+    res = run_git(repo_root, ["ls-remote", "--", target, ref], check=False)
+    if res.returncode != 0:
+        raise GitError(
+            f"Cannot reach remote '{strip_url_credentials(target)}' (network or authentication failure): "
+            f"{safe_display(redact_diagnostics((res.stderr or res.stdout).strip()))}"
+        )
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == ref:
+            return parts[0]
+    return ""
+
+
+class DuplicateKeyError(ValueError):
+    """A JSON object repeats a key; json.loads would silently keep only the last value."""
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise DuplicateKeyError(f"duplicate key {json.dumps(key, ensure_ascii=False)}")
+        obj[key] = value
+    return obj
+
+
+def loads_strict_json(text: str) -> Any:
+    """json.loads that refuses duplicate object keys (`{"enable_gitleaks": true, "enable_gitleaks": false}`)."""
+    return json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+
+
+def _read_json_strict(path: Path) -> dict[str, Any]:
+    """Parse JSON config strictly; fail-closed on syntax error, duplicate key or non-object root."""
+    try:
+        data = loads_strict_json(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise ConfigError(
             f"FAIL-CLOSED: Cannot parse config file '{path}': {exc}. "
@@ -525,6 +776,31 @@ def _read_json_strict(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ConfigError(f"FAIL-CLOSED: Config file '{path}' must contain a JSON object.")
     return data
+
+
+def config_file_present(path: Path, label: str = "config file") -> bool:
+    """False only when nothing at all exists at `path`; anything unusable there fails closed.
+
+    Uses lstat so a dangling symlink is seen (Path.exists() follows links and would report a missing file,
+    silently dropping every rule the config was meant to enforce).
+    """
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ConfigError(f"FAIL-CLOSED: Cannot inspect {label} '{path}': {exc.strerror or exc}.") from exc
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            info = os.stat(path)
+        except OSError as exc:
+            raise ConfigError(
+                f"FAIL-CLOSED: {label} '{path}' is a symlink whose target cannot be read ({exc.strerror or exc}). "
+                "Fix or remove the link; it is never treated as absent."
+            ) from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ConfigError(f"FAIL-CLOSED: {label} '{path}' exists but is not a regular file.")
+    return True
 
 
 def _validate_regex_list(items: Any, field_name: str, source_path: Path) -> list[str]:
@@ -547,7 +823,7 @@ def _validate_regex_list(items: Any, field_name: str, source_path: Path) -> list
 
 
 _STRING_CONFIG_KEYS = frozenset({
-    "orca_env", "orca_repo", "github_repo", "agent", "label",
+    "orca_env", "orca_repo", "github_repo", "agent", "label", "gitleaks_config",
     "mirror_remote", "github_remote", "mirror_branch",
     "local_branch", "base_branch", "mirror_base_branch", "github_branch",
     "mirror_git_name", "mirror_git_email",
@@ -563,24 +839,91 @@ def _validate_watch_paths(value: Any, source_path: Path) -> dict[str, str]:
     return dict(value)
 
 
-def load_config(git_common_dir: Path) -> LoadedConfig:
-    """Load global and project local configs with strict fail-closed validation."""
-    global_path = Path.home() / ".gemini" / "config" / "gemini2orca.local.json"
-    project_path = git_common_dir / "gemini2orca.local.json"
-    cfg = LoadedConfig(global_path=global_path, project_path=project_path)
+CONFIG_ENV_VAR = "GEMINI2ORCA_CONFIG"
+PROJECT_CONFIG_NAME = "gemini2orca.local.json"
+_LIST_CONFIG_KEYS = ("extra_redact_patterns", "extra_blocked_paths", "allow_redact_paths")
+_BOOL_CONFIG_KEYS = ("enable_gitleaks", "replace_allow_redact_paths")
+# Settings that decide how outbound content is checked; a repository-local file must not redirect them.
+_GLOBAL_ONLY_KEYS = ("gitleaks_config",)
 
-    for is_project, path in ((False, global_path), (True, project_path)):
-        if not path.exists():
+
+def global_config_candidates() -> list[tuple[str, Path]]:
+    """Global config locations in priority order (shared by every host: Gemini CLI, Codex, Claude Code)."""
+    home = Path.home()
+    return [
+        ("user-config", home / ".config" / "gemini2orca" / "config.local.json"),
+        ("legacy-gemini", home / ".gemini" / "config" / "gemini2orca.local.json"),
+    ]
+
+
+def resolve_global_config_path() -> tuple[Path, str]:
+    """Return (path, source) of the global config.
+
+    GEMINI2ORCA_CONFIG (when non-empty) wins; otherwise the first candidate that exists in any form (a
+    dangling link counts, so it fails closed instead of falling through to the next file); otherwise the
+    preferred default location, reported with source "default".
+    """
+    explicit = os.environ.get(CONFIG_ENV_VAR, "").strip()
+    if explicit:
+        return Path(os.path.expanduser(explicit)), "env"
+    candidates = global_config_candidates()
+    for source, path in candidates:
+        if os.path.lexists(path):
+            return path, source
+    return candidates[0][1], "default"
+
+
+def load_global_config() -> tuple[Path, str, dict[str, Any] | None]:
+    """(path, source, data or None when absent). An explicit GEMINI2ORCA_CONFIG must exist."""
+    path, source = resolve_global_config_path()
+    if not config_file_present(path, "global config"):
+        if source == "env":
+            raise ConfigError(
+                f"FAIL-CLOSED: {CONFIG_ENV_VAR} points to '{path}', which does not exist. "
+                f"Create it or unset {CONFIG_ENV_VAR}."
+            )
+        return path, source, None
+    return path, source, _read_json_strict(path)
+
+
+def load_config(git_common_dir: Path) -> LoadedConfig:
+    """Load global and project local configs with strict fail-closed validation.
+
+    List settings are concatenated (global first). A project sets `"replace_allow_redact_paths": true` to
+    drop the inherited global `allow_redact_paths` and use only its own list.
+    """
+    global_path, global_source, global_data = load_global_config()
+    project_path = git_common_dir / PROJECT_CONFIG_NAME
+    cfg = LoadedConfig(global_path=global_path, project_path=project_path, global_source=global_source)
+    project_data = _read_json_strict(project_path) if config_file_present(project_path, "project config") else None
+
+    for is_project, path, data in ((False, global_path, global_data), (True, project_path, project_data)):
+        if data is None:
             continue
-        data = _read_json_strict(path)
         if is_project:
             cfg.project_loaded = True
+            for key in _GLOBAL_ONLY_KEYS:
+                if data.get(key) is not None:
+                    raise ConfigError(
+                        f"FAIL-CLOSED: '{key}' may only be set in the global config ({global_path}), not in '{path}'."
+                    )
         else:
             cfg.global_loaded = True
 
-        cfg.extra_redact_patterns.extend(_validate_regex_list(data.get("extra_redact_patterns"), "extra_redact_patterns", path))
-        cfg.extra_blocked_paths.extend(_validate_regex_list(data.get("extra_blocked_paths"), "extra_blocked_paths", path))
-        cfg.allow_redact_paths.extend(_validate_regex_list(data.get("allow_redact_paths"), "allow_redact_paths", path))
+        for key in _BOOL_CONFIG_KEYS:
+            value = data.get(key)
+            if value is not None and not isinstance(value, bool):
+                raise ConfigError(
+                    f"FAIL-CLOSED: '{key}' in '{path}' must be a JSON boolean (true/false), not {json.dumps(value)}."
+                )
+
+        lists = {key: _validate_regex_list(data.get(key), key, path) for key in _LIST_CONFIG_KEYS}
+        if is_project and data.get("replace_allow_redact_paths") is True:
+            cfg.allow_redact_paths.clear()
+            cfg.allow_redact_paths_replaced = True
+        cfg.extra_redact_patterns.extend(lists["extra_redact_patterns"])
+        cfg.extra_blocked_paths.extend(lists["extra_blocked_paths"])
+        cfg.allow_redact_paths.extend(lists["allow_redact_paths"])
 
         verify_obj = data.get("verify")
         if verify_obj is not None:
@@ -593,14 +936,10 @@ def load_config(git_common_dir: Path) -> LoadedConfig:
                     cfg.verify[str(k)] = str(v).strip()
 
         for k, v in data.items():
-            if k in ("extra_redact_patterns", "extra_blocked_paths", "allow_redact_paths", "verify"):
+            if k in _LIST_CONFIG_KEYS or k in ("verify", "replace_allow_redact_paths"):
                 continue
             if v is None:
                 continue
-            if k == "enable_gitleaks" and not isinstance(v, bool):
-                raise ConfigError(
-                    f"FAIL-CLOSED: 'enable_gitleaks' in '{path}' must be a JSON boolean (true/false), not {json.dumps(v)}."
-                )
             if k == "watch_paths":
                 v = _validate_watch_paths(v, path)
             if k in _STRING_CONFIG_KEYS and not isinstance(v, str):
@@ -658,18 +997,23 @@ def validate_safe_token(value: str, field_name: str, pattern: str) -> str:
 
 
 def validate_branch_name(branch: str, field_name: str = "branch") -> str:
+    """Accept only names `git check-ref-format --branch` accepts, minus shell/CLI-hostile characters."""
     val = (branch or "").strip()
+    components = val.split("/")
     if (
         not val
-        or val.startswith("-")
+        or val == "@"
+        or val.startswith(("-", "/", "."))
+        or val.endswith(("/", "."))
         or ".." in val
-        or val.endswith(".")
-        or val.endswith("/")
-        or val.startswith("/")
         or "//" in val
-        or any(ch in val for ch in " \t\r\n~^:?*[\\]&|;%$`'\"<>")
+        or "/." in val
+        or "@{" in val
+        or any(part.endswith(".lock") for part in components)
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in val)
+        or any(ch in val for ch in " ~^:?*[\\]&|;%$`'\"<>")
     ):
-        raise ConfigError(f"Invalid or unsafe {field_name}: '{val}'.")
+        raise ConfigError(f"Invalid or unsafe {field_name}: '{safe_display(val)}'.")
     return val
 
 
@@ -710,19 +1054,41 @@ def validate_issue_number(issue: str) -> str:
     return validate_safe_token(issue, "issue_number", r"\d{1,10}")
 
 
-def resolve_orca_exe() -> str | None:
-    env_override = os.environ.get("ORCA_EXE", "").strip()
-    if env_override and Path(env_override).is_file():
-        return env_override
+_WINDOWS_BATCH_SUFFIXES = (".cmd", ".bat")
 
-    found = shutil.which("orca")
-    if found:
+
+def _is_windows_batch_wrapper(path: str) -> bool:
+    return path.lower().endswith(_WINDOWS_BATCH_SUFFIXES)
+
+
+def resolve_orca_exe() -> str | None:
+    """Locate the Orca CLI.
+
+    On Windows only a real `.exe` is accepted: a `.cmd`/`.bat` wrapper runs through cmd.exe, which cuts
+    arguments at newlines and expands `%VAR%` inside the (multi-line) prompt, so it is refused.
+    """
+    windows = sys.platform == "win32"
+    env_override = os.environ.get("ORCA_EXE", "").strip()
+    if env_override:
+        if windows and _is_windows_batch_wrapper(env_override):
+            raise ConfigError(
+                f"ORCA_EXE points to a batch wrapper ({env_override}). cmd.exe would truncate multi-line prompts "
+                "and expand %VARIABLES% in them; point ORCA_EXE at orca.exe instead."
+            )
+        if Path(env_override).is_file():
+            return env_override
+
+    found_names = ("orca.exe", "orca") if windows else ("orca",)
+    for name in found_names:
+        found = shutil.which(name)
+        if not found or (windows and _is_windows_batch_wrapper(found)):
+            continue
         norm = found.replace("/", "\\").lower()
         if not norm.endswith("\\programs\\orca\\orca.exe"):
             return found
 
     candidates: list[Path] = []
-    if sys.platform == "win32":
+    if windows:
         local_app = os.environ.get("LOCALAPPDATA", "")
         prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
         if local_app:
@@ -800,14 +1166,30 @@ def _pid_alive(pid: int) -> bool:
 
 
 class RepoLock:
-    """Exclusive lockfile in git_common_dir, owned by a random token and bound to a live PID."""
+    """Exclusive lockfile in git_common_dir, owned by a random token and bound to a live PID.
+
+    Breaking a dead owner's lock is serialized by a second exclusive `<lock>.takeover` file. That file is
+    itself recovered when its creator died mid-takeover (dead PID on this host) or it outlived
+    `takeover_stale_seconds`, so a process killed at the wrong moment can never block every later run.
+    """
 
     _held_tokens: set[str] = set()
 
-    def __init__(self, git_common_dir: Path, name: str = "gemini2orca.lock", stale_seconds: int = 1800) -> None:
+    def __init__(
+        self,
+        git_common_dir: Path,
+        name: str = "gemini2orca.lock",
+        stale_seconds: int = 1800,
+        takeover_stale_seconds: int = 120,
+    ) -> None:
         self.lock_path = git_common_dir / name
         self.stale_seconds = stale_seconds
+        self.takeover_stale_seconds = takeover_stale_seconds
         self.token = ""
+
+    @property
+    def takeover_path(self) -> Path:
+        return self.lock_path.with_name(self.lock_path.name + ".takeover")
 
     def __enter__(self) -> "RepoLock":
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -840,26 +1222,53 @@ class RepoLock:
             RepoLock._held_tokens.add(token)
         return True
 
-    def _read_owner(self) -> dict[str, Any] | None:
+    @staticmethod
+    def _read_record(path: Path) -> dict[str, Any] | None:
         try:
-            data = json.loads(self.lock_path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else None
         except (OSError, ValueError):
             return None
 
-    def _is_stale(self) -> bool:
-        owner = self._read_owner()
+    def _read_owner(self) -> dict[str, Any] | None:
+        return self._read_record(self.lock_path)
+
+    def _record_is_stale(self, path: Path, owner: dict[str, Any] | None, max_age: float) -> bool:
         pid = owner.get("pid") if owner else None
         if isinstance(pid, int) and owner.get("host", socket.gethostname()) == socket.gethostname():
             if pid == os.getpid():
-                # Same PID but a token we never issued: left behind by a dead process whose PID we reuse.
-                return owner.get("token") not in RepoLock._held_tokens
-            return not _pid_alive(pid)
-        # Unreadable or foreign-host lock: liveness is unknowable, fall back to age.
+                if path == self.lock_path:
+                    # Same PID but a token we never issued: left behind by a dead process whose PID we reuse.
+                    return owner.get("token") not in RepoLock._held_tokens
+            elif not _pid_alive(pid):
+                return True
+            elif path == self.lock_path:
+                return False
+            # A live PID may have been reused by an unrelated process: a takeover never takes this long.
+        # Unreadable or foreign-host record: liveness is unknowable, fall back to age.
         try:
-            return (time.time() - self.lock_path.stat().st_mtime) > self.stale_seconds
+            return (time.time() - path.stat().st_mtime) > max_age
         except OSError:
             return False
+
+    def _is_stale(self) -> bool:
+        return self._record_is_stale(self.lock_path, self._read_owner(), self.stale_seconds)
+
+    def _recover_stale_takeover(self) -> bool:
+        """Remove a takeover file abandoned by a dead or hung recoverer; True if it is gone now."""
+        breaker = self.takeover_path
+        owner = self._read_record(breaker)
+        if not self._record_is_stale(breaker, owner, self.takeover_stale_seconds):
+            return not os.path.lexists(breaker)
+        # Re-read just before removal so a fresh takeover created in the meantime is left alone.
+        current = self._read_record(breaker)
+        if (current or {}).get("token") != (owner or {}).get("token"):
+            return False
+        try:
+            breaker.unlink(missing_ok=True)
+        except OSError:
+            return False
+        return True
 
     def _break_stale_lock(self) -> bool:
         """Remove a dead owner's lock. A second exclusive file serializes competing takeovers."""
@@ -867,11 +1276,13 @@ class RepoLock:
             return True
         if not self._is_stale():
             return False
-        breaker = self.lock_path.with_name(self.lock_path.name + ".takeover")
+        breaker = self.takeover_path
         if not self._try_create(breaker):
-            raise Gemini2OrcaError(
-                f"Another process is recovering the stale lock '{self.lock_path}'. Retry; if this persists, delete '{breaker}'."
-            )
+            if not (self._recover_stale_takeover() and self._try_create(breaker)):
+                raise Gemini2OrcaError(
+                    f"Another process is recovering the stale lock '{self.lock_path}'. Retry; it is cleared "
+                    f"automatically once that process exits or after {self.takeover_stale_seconds}s."
+                )
         try:
             if os.path.lexists(self.lock_path) and not self._is_stale():
                 return False

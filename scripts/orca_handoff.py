@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,38 +32,61 @@ if str(_SCRIPT_DIR) not in sys.path:
 from common import (  # noqa: E402
     ConfigError,
     Gemini2OrcaError,
+    GitError,
     LoadedConfig,
     RepoContext,
+    SyncTargets,
     configure_stdio_utf8,
-    discover_mirror_remote,
     ensure_trusted_python,
     get_current_branch,
+    is_python_isolated,
+    is_repo_python_override_enabled,
     load_config,
+    ls_remote_branch,
     parse_github_slug,
     read_preview_state,
-    redact_diagnostics,
     resolve_full_sha,
     resolve_gh_exe,
     resolve_orca_exe,
     resolve_repo_context,
+    resolve_sync_targets,
     run_cmd,
     run_git,
     safe_display,
+    safe_json_dumps,
     strip_url_credentials,
     validate_branch_name,
     validate_cli_value,
     validate_issue_number,
+    validate_safe_token,
     validate_session_id,
 )
 from sanitize import (  # noqa: E402
     assert_sanitized_text,
+    compile_path_patterns,
     gitleaks_status,
+    is_blocked_path,
     load_allowlist,
     redact_for_display,
+    redact_json_strings,
     scan_text,
 )
 
 MAX_OUTBOUND_TEXT_LEN = 30_000
+
+# `orca_handoff.py wait`: default and ceiling of the caller's budget, and Orca's own per-call maximum.
+WAIT_DEFAULT_TIMEOUT = 120
+WAIT_DEFAULT_MAX_TIMEOUT = 600
+WAIT_HARD_MAX_TIMEOUT = 1800
+ORCA_WAIT_CALL_MAX = 600
+ORCA_WAIT_TIMED_OUT_EXIT = 2
+
+# Room kept on the Windows command line (32 767 UTF-16 units, minus safety) for the final Issue URL/number.
+WINDOWS_COMMAND_LINE_BUDGET = 32_000
+_ISSUE_NUMBER_RESERVE = "9" * 10
+
+OUTBOX_DIR_NAME = "gemini2orca-outbox"
+_REQUEST_ID_RE = r"[A-Za-z0-9][A-Za-z0-9:._-]{3,127}"
 
 
 def _pick_first(*values: str | None) -> str:
@@ -107,18 +133,58 @@ def _parse_timestamp_sort_key(value: Any) -> float:
     return 0.0
 
 
+def _parse_json(text: str) -> Any:
+    """Parsed JSON, or None when `text` is not a JSON document."""
+    if not text or not text.strip():
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def _envelope_failed(res: Any, parsed: Any) -> bool:
+    """A command failed if it exited non-zero or its JSON envelope says `ok: false` (even with exit 0)."""
+    return res.returncode != 0 or (isinstance(parsed, dict) and parsed.get("ok") is False)
+
+
+def _envelope_error(parsed: Any) -> str:
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    if isinstance(error, dict):
+        return redact_for_display(str(error.get("message") or error.get("code") or ""))
+    return redact_for_display(str(error or ""))
+
+
 def _invoke_orca_json(orca_exe: str | None, args: list[str]) -> dict[str, Any] | None:
     """Return Orca's JSON envelope (including `ok: false` errors), or None when there is none."""
     if not orca_exe:
         return None
     res = run_cmd([orca_exe, *args], check=False)
-    try:
-        parsed = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return None
+    parsed = _parse_json(res.stdout)
     if not isinstance(parsed, dict) or (res.returncode != 0 and parsed.get("ok")):
         return None
     return parsed
+
+
+def _runtime_reachable(envelope: dict[str, Any] | None) -> bool:
+    """`orca status --json` answered ok and does not report `result.runtime.reachable: false`."""
+    if not envelope or envelope.get("ok") is not True:
+        return False
+    result = envelope.get("result")
+    runtime = result.get("runtime") if isinstance(result, dict) else None
+    return not (isinstance(runtime, dict) and runtime.get("reachable") is False)
+
+
+def _gh_env() -> dict[str, str]:
+    """gh always talks to github.com: GH_HOST/GH_ENTERPRISE_TOKEN in the environment cannot redirect it."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("GH_HOST", "GH_REPO")}
+    env.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0")
+    env.setdefault("LC_ALL", "C.UTF-8")
+    return env
+
+
+def _run_gh(gh_exe: str, args: list[str], *, check: bool = False) -> Any:
+    return run_cmd([gh_exe, *args], check=check, env=_gh_env())
 
 
 def _is_gh_logged_in(gh_exe: str | None) -> bool:
@@ -126,9 +192,9 @@ def _is_gh_logged_in(gh_exe: str | None) -> bool:
     if not gh_exe:
         return False
     host = ["--hostname", "github.com"]
-    res = run_cmd([gh_exe, "auth", "status", "--active", *host], check=False)
+    res = _run_gh(gh_exe, ["auth", "status", "--active", *host])
     if res.returncode != 0 and "unknown flag" in f"{res.stdout}{res.stderr}".lower():
-        res = run_cmd([gh_exe, "auth", "status", *host], check=False)
+        res = _run_gh(gh_exe, ["auth", "status", *host])
     return res.returncode == 0
 
 
@@ -273,35 +339,18 @@ class HandoffContext:
         detected_br = get_current_branch(self.repo.repo_root)
         self.detected_branch = "" if detected_br == "HEAD" else detected_br
 
-        self.local_branch = validate_branch_name(
-            _pick_first(
-                getattr(args, "local_branch", ""),
-                self.cfg.merged.get("local_branch"),
-                self.cfg.merged.get("base_branch"),
-                self.detected_branch,
-                "main",
-            ),
-            "local_branch",
+        # Same resolution as sync_mirror.py, including <git-common-dir>/github-sync-state.json.
+        self.targets: SyncTargets = resolve_sync_targets(
+            self.repo,
+            self.cfg,
+            cli_remote=_pick_first(getattr(args, "mirror_remote", ""), getattr(args, "github_remote", "")),
+            cli_local_branch=getattr(args, "local_branch", "") or "",
+            cli_base_branch=_pick_first(getattr(args, "mirror_base_branch", ""), getattr(args, "base_branch", "")),
+            current_branch=detected_br,
         )
-        self.mirror_base_branch = validate_branch_name(
-            _pick_first(
-                getattr(args, "mirror_base_branch", ""),
-                getattr(args, "base_branch", ""),
-                self.cfg.merged.get("mirror_base_branch"),
-                self.cfg.merged.get("github_branch"),
-                self.cfg.merged.get("base_branch"),
-                self.local_branch,
-            ),
-            "mirror_base_branch",
-        )
-
-        preferred_remote = _pick_first(
-            getattr(args, "mirror_remote", ""),
-            getattr(args, "github_remote", ""),
-            self.cfg.merged.get("mirror_remote"),
-            self.cfg.merged.get("github_remote"),
-        )
-        self.mirror = discover_mirror_remote(self.repo.repo_root, preferred_remote)
+        self.local_branch = self.targets.local_branch
+        self.mirror_base_branch = self.targets.mirror_base_branch
+        self.mirror = self.targets.mirror
         self.github_repo = _pick_first(
             getattr(args, "github_repo", ""),
             self.cfg.merged.get("github_repo"),
@@ -311,6 +360,7 @@ class HandoffContext:
             raise ConfigError(f"Invalid github_repo: '{safe_display(self.github_repo)}' (expected owner/repo).")
 
         configured_env = _pick_first(getattr(args, "orca_env", ""), self.cfg.merged.get("orca_env"))
+        self.env_explicit = bool(configured_env)
         if configured_env:
             validate_cli_value(configured_env, "orca_env")
             self.env_info = {"name": configured_env, "all": [configured_env], "source": "config/arg"}
@@ -319,6 +369,7 @@ class HandoffContext:
         self.orca_env: str = self.env_info["name"]
 
         configured_repo = _pick_first(getattr(args, "orca_repo", ""), self.cfg.merged.get("orca_repo"))
+        self.repo_explicit = bool(configured_repo)
         if configured_repo:
             validate_cli_value(configured_repo, "orca_repo")
             self.repo_info = {
@@ -332,6 +383,7 @@ class HandoffContext:
                 self.orca_exe, self.orca_env, self.github_repo, self.repo.repo_root
             )
         self.orca_repo: str = self.repo_info["selector"]
+        self.allow_repo_mismatch = bool(getattr(args, "allow_orca_repo_mismatch", False))
 
         self.agent = validate_cli_value(
             _pick_first(getattr(args, "agent", ""), self.cfg.merged.get("agent"), "claude"), "agent"
@@ -344,9 +396,10 @@ class HandoffContext:
         if not self.orca_exe:
             raise Gemini2OrcaError("Orca CLI binary not found. Ensure Orca Desktop is installed and logged in.")
         st = _invoke_orca_json(self.orca_exe, ["status", "--json"])
-        if not st or not st.get("ok"):
+        if not _runtime_reachable(st):
             raise Gemini2OrcaError(
-                "Orca runtime did not respond to 'orca status --json'. Ensure Orca Desktop is running and signed in."
+                "Orca runtime did not respond to 'orca status --json' (or reports it unreachable). "
+                "Ensure Orca Desktop is running and signed in."
             )
         if not self.orca_env:
             raise Gemini2OrcaError(
@@ -363,32 +416,49 @@ class HandoffContext:
                 f"Pass --orca-repo id:<id>/name:<name> or set 'orca_repo' in {self.cfg.project_path}."
             )
 
-    def assert_remote_target_ready(self) -> None:
+    def probe_remote_target(self) -> dict[str, Any]:
         """Ask the *remote* environment itself; `orca status` only proves the local runtime is up."""
+        probe: dict[str, Any] = {"answered": False, "error": "", "matches": 0, "slugs": [], "conflict": False}
         resp = _invoke_orca_json(self.orca_exe, ["repo", "list", "--environment", self.orca_env, "--json"])
-        if not resp or not resp.get("ok"):
-            error = (resp or {}).get("error")
-            detail = str(error.get("message") or "") if isinstance(error, dict) else ""
-            raise Gemini2OrcaError(
-                f"Remote Orca environment '{self.orca_env}' did not answer `orca repo list`. Nothing was created. "
-                f"{redact_for_display(detail)}".rstrip()
-            )
+        if not resp or resp.get("ok") is not True:
+            probe["error"] = _envelope_error(resp)
+            return probe
+        probe["answered"] = True
         listed = (resp.get("result") or {}).get("repos") or []
         repos = [r for r in listed if isinstance(r, dict)]
+        probe["available"] = [str(r.get("displayName") or r.get("id")) for r in repos]
         matches = [r for r in repos if _selector_matches(self.orca_repo, r)]
-        if len(matches) != 1:
-            names = ", ".join(str(r.get("displayName") or r.get("id")) for r in repos) or "<none>"
+        probe["matches"] = len(matches)
+        if len(matches) == 1:
+            slugs = _extract_exact_repo_slugs(matches[0])
+            probe["slugs"] = sorted(slugs)
+            probe["conflict"] = bool(self.github_repo and slugs and self.github_repo.lower() not in slugs)
+        return probe
+
+    def assert_remote_target_ready(self) -> None:
+        probe = self.probe_remote_target()
+        if not probe["answered"]:
             raise Gemini2OrcaError(
-                f"Orca repo selector '{self.orca_repo}' matches {len(matches)} repos on environment '{self.orca_env}' "
+                f"Remote Orca environment '{self.orca_env}' did not answer `orca repo list`. Nothing was created. "
+                f"{probe['error']}".rstrip()
+            )
+        if probe["matches"] != 1:
+            names = ", ".join(probe.get("available") or []) or "<none>"
+            raise Gemini2OrcaError(
+                f"Orca repo selector '{self.orca_repo}' matches {probe['matches']} repos on environment '{self.orca_env}' "
                 f"(available: {names}). Nothing was created."
             )
-        slugs = _extract_exact_repo_slugs(matches[0])
-        if self.github_repo and slugs and self.github_repo.lower() not in slugs:
-            print(
-                f"[WARN] Configured Orca repo '{self.orca_repo}' is {', '.join(sorted(slugs))}, "
-                f"but this project mirrors to '{self.github_repo}'. Check 'orca_repo' if that is not intended.",
-                file=sys.stderr,
+        if probe["conflict"]:
+            message = (
+                f"Orca repo '{self.orca_repo}' is {', '.join(probe['slugs'])}, but this project mirrors to "
+                f"'{self.github_repo}'."
             )
+            if not self.allow_repo_mismatch:
+                raise Gemini2OrcaError(
+                    f"{message} Nothing was created. Fix 'orca_repo'/'github_repo', or pass "
+                    "--allow-orca-repo-mismatch if the remote repository really is a different project."
+                )
+            print(f"[WARN] {message} Proceeding because --allow-orca-repo-mismatch was given.", file=sys.stderr)
 
     def check_text_safe(self, text: str, field_name: str, *, max_len: int = MAX_OUTBOUND_TEXT_LEN) -> None:
         if len(text) > max_len:
@@ -403,15 +473,58 @@ class HandoffContext:
             allowlist=self.allowlist,
         )
 
+    def write_outbox(self, label: str, text: str) -> Path:
+        """Store already-sanitized text under <git-dir> so a fallback command can pass it as --body-file."""
+        outbox = self.repo.git_dir / OUTBOX_DIR_NAME
+        outbox.mkdir(parents=True, exist_ok=True)
+        path = outbox / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}.md"
+        with open(path, "x", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        return path
+
 
 _read_preview_state = read_preview_state
 
 
-def _print_tool_output(res: Any) -> None:
-    if res.stdout:
-        print(safe_display(res.stdout).rstrip())
+def _print_tool_output(res: Any, *, failed: bool | None = None) -> None:
+    """Show a tool's output. JSON stays valid JSON; anything from a failed call is redacted."""
+    parsed = _parse_json(res.stdout)
+    if failed is None:
+        failed = _envelope_failed(res, parsed)
+    if parsed is not None:
+        print(safe_json_dumps(redact_json_strings(parsed) if failed else parsed))
+    elif res.stdout:
+        print((redact_for_display(res.stdout) if failed else safe_display(res.stdout)).rstrip())
     if res.stderr:
         print(redact_for_display(res.stderr).rstrip(), file=sys.stderr)
+
+
+def _find_request_id(parsed: Any) -> str:
+    """requestId from an Orca receipt (`result.receipt` / `result.mutation` / `result.launch.receipt`)."""
+    result = parsed.get("result") if isinstance(parsed, dict) else None
+    if not isinstance(result, dict):
+        return ""
+    launch = result.get("launch") if isinstance(result.get("launch"), dict) else {}
+    for holder in (result.get("receipt"), result.get("mutation"), launch.get("receipt"), result):
+        if isinstance(holder, dict) and holder.get("requestId"):
+            value = str(holder["requestId"]).strip()
+            return value if re.fullmatch(_REQUEST_ID_RE, value) else ""
+    return ""
+
+
+def _print_request_id(parsed: Any, ctx: "HandoffContext") -> None:
+    request_id = _find_request_id(parsed)
+    if request_id:
+        print(f"REQUEST_ID={request_id}")
+        print(
+            f"[NEXT] Wait for the turn to finish: orca_handoff.py wait --request-id {request_id} "
+            f"--orca-env {ctx.orca_env}"
+        )
+
+
+def _one_line(text: str) -> str:
+    """Escape a value for a single display line (file names may contain newlines and tabs)."""
+    return safe_display(text).replace("\n", "\\n").replace("\t", "\\t")
 
 
 # ---------------------------------------------------------------------------
@@ -419,20 +532,49 @@ def _print_tool_output(res: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _probe_doctor_targets(ctx: HandoffContext) -> dict[str, Any]:
+    """Really ask the remote environment and repository (an explicit name alone proves nothing)."""
+    probe: dict[str, Any] = {
+        "env_reachable": None,
+        "env_error": "",
+        "repo_found": None,
+        "repo_error": "",
+        "repo_slugs": [],
+        "repo_conflict": False,
+    }
+    if not ctx.orca_exe or not ctx.orca_env:
+        return probe
+    st = _invoke_orca_json(ctx.orca_exe, ["status", "--environment", ctx.orca_env, "--json"])
+    probe["env_reachable"] = _runtime_reachable(st)
+    if not probe["env_reachable"]:
+        probe["env_error"] = _envelope_error(st) or "no answer, or result.runtime.reachable is false"
+        return probe
+    if not ctx.orca_repo:
+        return probe
+    target = ctx.probe_remote_target()
+    if not target["answered"]:
+        probe["repo_found"] = False
+        probe["repo_error"] = target["error"] or "`orca repo list` did not answer"
+        return probe
+    probe["repo_found"] = target["matches"] == 1
+    if target["matches"] != 1:
+        probe["repo_error"] = f"selector matches {target['matches']} repos"
+    probe["repo_slugs"] = target["slugs"]
+    probe["repo_conflict"] = target["conflict"]
+    return probe
+
+
 def cmd_doctor(ctx: HandoffContext, args: argparse.Namespace) -> int:
     git_ver = run_git(ctx.repo.repo_root, ["--version"], check=False).stdout.strip()
     orca_st = _invoke_orca_json(ctx.orca_exe, ["status", "--json"])
-    orca_ok = bool(orca_st and orca_st.get("ok"))
+    orca_ok = _runtime_reachable(orca_st)
     gh_logged = _is_gh_logged_in(ctx.gh_exe)
     gh_visibility = ""
     if gh_logged and ctx.gh_exe and ctx.github_repo:
-        vr = run_cmd([ctx.gh_exe, "repo", "view", ctx.github_repo, "--json", "visibility,isPrivate"], check=False)
-        if vr.returncode == 0 and vr.stdout.strip():
-            try:
-                vdata = json.loads(vr.stdout)
-                gh_visibility = str(vdata.get("visibility") or ("PRIVATE" if vdata.get("isPrivate") else "PUBLIC"))
-            except json.JSONDecodeError:
-                pass
+        vr = _run_gh(ctx.gh_exe, ["repo", "view", ctx.github_repo, "--json", "visibility,isPrivate"])
+        vdata = _parse_json(vr.stdout) if vr.returncode == 0 else None
+        if isinstance(vdata, dict):
+            gh_visibility = str(vdata.get("visibility") or ("PRIVATE" if vdata.get("isPrivate") else "PUBLIC"))
 
     preview: dict[str, Any] | None = None
     preview_error = ""
@@ -441,10 +583,42 @@ def cmd_doctor(ctx: HandoffContext, args: argparse.Namespace) -> int:
     except ConfigError as exc:
         preview_error = str(exc)
 
+    probe = _probe_doctor_targets(ctx) if orca_ok else {
+        "env_reachable": None, "env_error": "", "repo_found": None, "repo_error": "", "repo_slugs": [],
+        "repo_conflict": False,
+    }  # fmt: skip
     gitleaks_enabled = ctx.cfg.merged.get("enable_gitleaks") is True
     gitleaks = gitleaks_status()
-    gitleaks_ok = bool(gitleaks["exe"]) or not gitleaks_enabled
-    ready = bool(ctx.orca_exe and orca_ok and ctx.orca_env and ctx.orca_repo and gitleaks_ok and not preview_error)
+    gitleaks_runnable = bool(gitleaks["exe"] and gitleaks["version"])
+    python_isolated = is_python_isolated()
+    repo_python_override = is_repo_python_override_enabled()
+
+    problems: list[str] = []
+    if not ctx.orca_exe:
+        problems.append("Orca CLI not found")
+    elif not orca_ok:
+        problems.append("local Orca runtime not reachable")
+    if not ctx.orca_env:
+        problems.append("no Orca environment")
+    elif orca_ok and not probe["env_reachable"]:
+        problems.append(f"Orca environment '{ctx.orca_env}' not reachable ({probe['env_error']})")
+    if not ctx.orca_repo:
+        problems.append("no Orca repo matched")
+    elif probe["env_reachable"] and not probe["repo_found"]:
+        problems.append(f"Orca repo '{ctx.orca_repo}' not found ({probe['repo_error']})")
+    if probe["repo_conflict"]:
+        problems.append(
+            f"Orca repo '{ctx.orca_repo}' is {', '.join(probe['repo_slugs'])}, not '{ctx.github_repo}'"
+        )
+    if gitleaks_enabled and not gitleaks_runnable:
+        problems.append("gitleaks enabled but not runnable")
+    if preview_error:
+        problems.append("preview record unreadable")
+    if not python_isolated:
+        problems.append("Python not started in isolated mode (-I)")
+    if repo_python_override:
+        problems.append("GEMINI2ORCA_ALLOW_REPO_PYTHON=1 disables the repository-interpreter guard")
+    ready = not problems
     exit_code = 1 if args.strict and not ready else 0
     verify_shown = {k: redact_for_display(v) for k, v in ctx.cfg.verify.items()}
     mode_map = {
@@ -454,20 +628,35 @@ def cmd_doctor(ctx: HandoffContext, args: argparse.Namespace) -> int:
         "ambiguous": f"Ambiguous remotes ({ctx.mirror.get('available', '')}) — set mirror_remote explicitly",
     }
     mode_desc = mode_map.get(ctx.mirror.get("mode", ""), ctx.mirror.get("mode", ""))
+    base_source = ctx.targets.mirror_base_branch_source + (
+        f": {ctx.targets.mirror_base_branch_detail}" if ctx.targets.mirror_base_branch_detail else ""
+    )
 
     if args.json:
         payload = {
             "python_exe": sys.executable,
             "python_trusted": True,
+            "python_isolated": python_isolated,
+            "repo_python_override": repo_python_override,
             "git_version": git_ver,
             "repo_root": str(ctx.repo.repo_root),
             "git_dir": str(ctx.repo.git_dir),
             "git_common_dir": str(ctx.repo.git_common_dir),
+            "config_path": str(ctx.cfg.global_path),
+            "config_source": ctx.cfg.global_source,
+            "config_loaded": ctx.cfg.global_loaded,
+            "project_config_path": str(ctx.cfg.project_path),
+            "project_config_loaded": ctx.cfg.project_loaded,
+            "allow_redact_paths_count": len(ctx.cfg.allow_redact_paths),
+            "allow_redact_paths_replaced": ctx.cfg.allow_redact_paths_replaced,
             "repo_mode": ctx.mirror.get("mode"),
             "local_branch": ctx.local_branch,
+            "local_branch_source": ctx.targets.local_branch_source,
             "mirror_base_branch": ctx.mirror_base_branch,
+            "mirror_base_branch_source": base_source,
             "detected_branch": ctx.detected_branch,
             "mirror_remote": ctx.mirror.get("remote", ""),
+            "mirror_remote_source": ctx.targets.mirror_remote_source,
             "mirror_url": strip_url_credentials(ctx.mirror.get("fetch_url", "")),
             "github_repo": ctx.github_repo,
             "github_visibility": gh_visibility,
@@ -475,47 +664,58 @@ def cmd_doctor(ctx: HandoffContext, args: argparse.Namespace) -> int:
             "orca_runtime_ok": orca_ok,
             "orca_env": ctx.orca_env,
             "orca_env_source": ctx.env_info.get("source"),
+            "orca_env_reachable": probe["env_reachable"],
             "orca_repo": ctx.orca_repo,
             "orca_repo_source": ctx.repo_info.get("source"),
+            "orca_repo_found": probe["repo_found"],
+            "orca_repo_slugs": probe["repo_slugs"],
+            "orca_repo_conflict": probe["repo_conflict"],
             "gh_exe": ctx.gh_exe or "",
             "gh_logged_in": gh_logged,
             "gitleaks_enabled": gitleaks_enabled,
             "gitleaks_exe": gitleaks["exe"],
             "gitleaks_version": gitleaks["version"],
+            "gitleaks_runnable": gitleaks_runnable,
             "verify": verify_shown,
             "active_preview": preview,
             "preview_error": preview_error,
+            "problems": problems,
             "ready": ready,
         }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(safe_json_dumps(payload))
         return exit_code
 
     print("=== Gemini2Orca Environment & Login-State Doctor ===")
-    print(f"Python Runtime     : {sys.executable} [OK: trusted host Python]")
+    isolation = "isolated -I" if python_isolated else "NOT isolated: start with `py -3 -I` / `python3 -I`"
+    print(f"Python Runtime     : {sys.executable} [{isolation}]")
+    if repo_python_override:
+        print("[WARNING] GEMINI2ORCA_ALLOW_REPO_PYTHON=1 is set: the repository-interpreter guard is OFF. Unset it.")
     print(f"Git Version        : {git_ver or '<unknown>'}")
     print(f"Repo Root          : {ctx.repo.repo_root}")
     print(f"Git Common Dir     : {ctx.repo.git_common_dir}")
     print(f"Repo Mode          : {mode_desc}")
     print(f"Local Branch       : {ctx.local_branch}" + (f" (HEAD: {ctx.detected_branch})" if ctx.detected_branch else " (detached HEAD)"))
-    print(f"Mirror Base Branch : {ctx.mirror_base_branch}")
+    print(f"Mirror Base Branch : {ctx.mirror_base_branch} [{base_source}]")
     masked_url = strip_url_credentials(ctx.mirror.get("fetch_url", ""))
-    print(f"Mirror Remote      : {ctx.mirror['remote']} -> {masked_url}" if ctx.mirror.get("remote") else "Mirror Remote      : <none / ambiguous>")
+    print(f"Mirror Remote      : {ctx.mirror['remote']} -> {masked_url} [{ctx.targets.mirror_remote_source}]" if ctx.mirror.get("remote") else "Mirror Remote      : <none / ambiguous>")
     print(f"GitHub Repo Slug   : {ctx.github_repo or '<not detected; pass --github-repo or configure mirror_remote>'}")
     if gh_visibility:
         warn = " [WARNING: PUBLIC repo — double-check sanitization rules!]" if gh_visibility.upper() == "PUBLIC" else ""
         print(f"GitHub Visibility  : {gh_visibility}{warn}")
     print(f"Default Agent      : {ctx.agent}")
     print(f"Issue Label        : {ctx.label}")
-    print(f"Global Override    : {ctx.cfg.global_path} ({'loaded' if ctx.cfg.global_loaded else 'not set'})")
+    print(f"Global Config      : {ctx.cfg.global_path} [{ctx.cfg.global_source}] ({'loaded' if ctx.cfg.global_loaded else 'not set'})")
     print(f"Project Override   : {ctx.cfg.project_path} ({'loaded' if ctx.cfg.project_loaded else 'not set'})")
+    replaced = " (project replaces the global list)" if ctx.cfg.allow_redact_paths_replaced else ""
+    print(f"Content-scan Opt-outs: {len(ctx.cfg.allow_redact_paths)} allow_redact_paths pattern(s){replaced}")
     if preview:
-        print(f"Active Preview     : branch={preview.get('branch')} sha={str(preview.get('feature_sha', ''))[:12]} mode={preview.get('mode')} state={preview.get('state', 'active')}")
+        print(f"Active Preview     : branch={_one_line(str(preview.get('branch')))} sha={str(preview.get('feature_sha', ''))[:12]} mode={_one_line(str(preview.get('mode')))} state={_one_line(str(preview.get('state', '<missing>')))}")
     if preview_error:
         print(f"Active Preview     : [ERROR] {preview_error}")
-    if gitleaks["exe"]:
-        print(f"Gitleaks           : installed ({gitleaks['version'] or 'unknown version'}), {'enabled' if gitleaks_enabled else 'disabled'}")
+    if gitleaks_runnable:
+        print(f"Gitleaks           : installed ({gitleaks['version']}), {'enabled' if gitleaks_enabled else 'disabled'}")
     elif gitleaks_enabled:
-        print("Gitleaks           : [ERROR] enabled but not installed — push/init-mirror will abort until it is installed or disabled")
+        print("Gitleaks           : [ERROR] enabled but not installed or not runnable — push/init-mirror will abort until it is fixed or disabled")
     else:
         print("Gitleaks           : disabled (not installed)")
 
@@ -528,13 +728,22 @@ def cmd_doctor(ctx: HandoffContext, args: argparse.Namespace) -> int:
             print("[OK] Orca Runtime  : reachable (reusing local Orca Desktop login)")
         else:
             print("[WARN] Orca Runtime did not respond to 'orca status --json'. Ensure Orca Desktop is running & signed in.")
-        if ctx.orca_env:
+        if ctx.orca_env and probe["env_reachable"] is False:
+            print(f"[FAIL] Orca Env    : {ctx.orca_env} [{ctx.env_info.get('source')}] is not reachable ({probe['env_error']})")
+        elif ctx.orca_env:
             all_envs = ctx.env_info.get("all") or []
             extra = f" (all: {', '.join(all_envs)})" if len(all_envs) > 1 else ""
             print(f"[OK] Orca Env      : {ctx.orca_env} [{ctx.env_info.get('source')}]{extra}")
         else:
             print("[WARN] Orca Env    : no paired remote environment found. Pair one in Orca Desktop first.")
-        if ctx.orca_repo:
+        if ctx.orca_repo and probe["repo_found"] is False:
+            print(f"[FAIL] Orca Repo   : {ctx.orca_repo} [{ctx.repo_info.get('source')}] not usable ({probe['repo_error']})")
+        elif probe["repo_conflict"]:
+            print(
+                f"[FAIL] Orca Repo   : {ctx.orca_repo} is {', '.join(probe['repo_slugs'])}, but this project mirrors to "
+                f"'{ctx.github_repo}'. dispatch refuses it without --allow-orca-repo-mismatch."
+            )
+        elif ctx.orca_repo:
             print(f"[OK] Orca Repo     : {ctx.repo_info.get('display_name')} ({ctx.orca_repo}) [{ctx.repo_info.get('source')}]")
         else:
             avail = ", ".join(ctx.repo_info.get("all") or []) or "<none>"
@@ -555,6 +764,11 @@ def cmd_doctor(ctx: HandoffContext, args: argparse.Namespace) -> int:
     else:
         print("  (not configured — verify-live will auto-detect or ask user)")
 
+    print("\n--- 4. Readiness ---")
+    if ready:
+        print("[OK] Ready for dispatch.")
+    for problem in problems:
+        print(f"[NOT READY] {problem}")
     return exit_code
 
 
@@ -574,8 +788,9 @@ def cmd_status(ctx: HandoffContext, _args: argparse.Namespace) -> int:
     if preview:
         print("\n=== Active Local Preview Transaction ===")
         print(
-            f"  branch={preview.get('branch')} mode={preview.get('mode')} "
-            f"feature_sha={preview.get('feature_sha')} base_sha={preview.get('base_sha')}"
+            f"  branch={_one_line(str(preview.get('branch')))} mode={_one_line(str(preview.get('mode')))} "
+            f"state={_one_line(str(preview.get('state', '<missing>')))} "
+            f"feature_sha={_one_line(str(preview.get('feature_sha')))} base_sha={_one_line(str(preview.get('base_sha')))}"
         )
 
     print(f"\n=== GitHub Open '{ctx.label}' Issues ({ctx.github_repo or '<none>'}) ===")
@@ -586,9 +801,8 @@ def cmd_status(ctx: HandoffContext, _args: argparse.Namespace) -> int:
     elif not _is_gh_logged_in(ctx.gh_exe):
         print("gh CLI is not logged in. Run: gh auth login")
     else:
-        il = run_cmd(
-            [ctx.gh_exe, "issue", "list", "--repo", ctx.github_repo, "--label", ctx.label, "--state", "open", "--limit", "15"],
-            check=False,
+        il = _run_gh(
+            ctx.gh_exe, ["issue", "list", "--repo", ctx.github_repo, "--label", ctx.label, "--state", "open", "--limit", "15"]
         )
         if il.returncode != 0:
             print(f"[QUERY FAILED] Issue list is unknown (exit {il.returncode}), not empty:")
@@ -596,28 +810,54 @@ def cmd_status(ctx: HandoffContext, _args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_ensure_label(ctx: HandoffContext, _args: argparse.Namespace) -> int:
+_LABEL_COLOR = "0E8A16"
+_LABEL_DESCRIPTION = "Tasks dispatched from local Verifier to remote Orca"
+
+
+def _label_exists(ctx: HandoffContext) -> bool | None:
+    """True/False when gh could answer, None when this gh cannot list labels as JSON."""
+    res = _run_gh(
+        ctx.gh_exe, ["label", "list", "--repo", ctx.github_repo, "--search", ctx.label, "--json", "name", "--limit", "100"]
+    )
+    data = _parse_json(res.stdout) if res.returncode == 0 else None
+    if not isinstance(data, list):
+        return None
+    return any(isinstance(item, dict) and str(item.get("name", "")).lower() == ctx.label.lower() for item in data)
+
+
+def _ensure_label(ctx: HandoffContext, *, force: bool = False) -> str:
+    """Reuse an existing label as is; create it when missing. Only `force` overwrites its color/description."""
+    if not force and _label_exists(ctx):
+        return "exists"
+    argv = [
+        "label", "create", ctx.label, "--repo", ctx.github_repo, "--color", _LABEL_COLOR,
+        "--description", _LABEL_DESCRIPTION,
+    ]  # fmt: skip
+    if force:
+        argv.append("--force")
+    res = _run_gh(ctx.gh_exe, argv)
+    if res.returncode == 0:
+        return "updated" if force else "created"
+    detail = f"{res.stdout}\n{res.stderr}"
+    if not force and "already exists" in detail.lower():
+        return "exists"
+    raise Gemini2OrcaError(
+        f"gh label create failed (exit {res.returncode}): {redact_for_display(detail.strip())}"
+    )
+
+
+def cmd_ensure_label(ctx: HandoffContext, args: argparse.Namespace) -> int:
     if not ctx.github_repo:
         raise ConfigError("Cannot resolve GitHub repo slug. Pass --github-repo or configure mirror_remote.")
     if not _is_gh_logged_in(ctx.gh_exe):
         raise Gemini2OrcaError("gh CLI is not logged in. Run 'gh auth login' first.")
-    run_cmd(
-        [
-            ctx.gh_exe,
-            "label",
-            "create",
-            ctx.label,
-            "--repo",
-            ctx.github_repo,
-            "--color",
-            "0E8A16",
-            "--description",
-            "Tasks dispatched from local Verifier to remote Orca",
-            "--force",
-        ],
-        check=True,
-    )
-    print(f"[OK] Label '{ctx.label}' is ready on {ctx.github_repo}")
+    outcome = _ensure_label(ctx, force=bool(getattr(args, "force", False)))
+    detail = {
+        "exists": "already exists; reused unchanged (pass --force to reset its color/description)",
+        "created": "created",
+        "updated": "color/description overwritten (--force)",
+    }[outcome]
+    print(f"[OK] Label '{ctx.label}' on {ctx.github_repo}: {detail}")
     return 0
 
 
@@ -667,16 +907,29 @@ def _build_dispatch_prompt(
     return "\n".join(lines)
 
 
+_POWERSHELL_BARE_ARG_RE = re.compile(r"[A-Za-z0-9_./:=\\-]+")
+
+
 def _format_command(argv: list[str]) -> str:
-    return subprocess.list2cmdline(argv) if sys.platform == "win32" else shlex.join(argv)
+    """A command line the user can paste: PowerShell quoting on Windows, POSIX shell quoting elsewhere."""
+    if sys.platform != "win32":
+        return shlex.join(argv)
+    return " ".join(a if _POWERSHELL_BARE_ARG_RE.fullmatch(a) else "'" + a.replace("'", "''") + "'" for a in argv)
+
+
+def _script_command(*args: str) -> list[str]:
+    """This script run by the trusted host Python in isolated mode (never a repository virtualenv)."""
+    python = ["py", "-3", "-I"] if sys.platform == "win32" else ["python3", "-I"]
+    return [*python, str(Path(__file__).resolve()), *args]
+
+
+def _windows_command_line_length(argv: list[str]) -> int:
+    return len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2
 
 
 def _find_operation_id(stdout: str) -> str:
     """Extract the idempotent launch operation ID from an Orca error or result envelope."""
-    try:
-        parsed = json.loads(stdout)
-    except ValueError:
-        return ""
+    parsed = _parse_json(stdout)
     if not isinstance(parsed, dict):
         return ""
     error, result = parsed.get("error"), parsed.get("result")
@@ -687,47 +940,81 @@ def _find_operation_id(stdout: str) -> str:
 
 
 def _print_launch_recovery(
-    args: argparse.Namespace, wt_name: str, issue_num: str, issue_url: str, operation_id: str
+    ctx: HandoffContext,
+    args: argparse.Namespace,
+    *,
+    wt_name: str,
+    issue_num: str,
+    issue_url: str,
+    title: str,
+    body: str,
+    launch_attempted: bool,
+    operation_id: str,
 ) -> None:
-    """After a failed launch, show the one command that retries without a second Issue or agent."""
+    """After a failure past the point of no return, show how to continue without a second Issue or agent."""
     if issue_num:
         print(f"[RECOVERY] GitHub Issue #{issue_num} already exists: {issue_url}", file=sys.stderr)
-    argv = ["orca_handoff.py", "dispatch", *(["--issue", issue_num] if issue_num else ["--no-issue"]), "--name", wt_name]
-    for flag in (
-        "repo_path", "local_branch", "mirror_base_branch", "base_branch", "mirror_remote", "github_remote",
-        "github_repo", "orca_env", "orca_repo", "agent", "label", "model", "effort", "surface",
-        "title", "title_file", "body", "body_file",
-    ):  # fmt: skip
-        value = getattr(args, flag, "")
-        if value:
-            argv.append(f"--{flag.replace('_', '-')}={value}")
-    if args.stdin:
-        argv.append("--stdin")
     operation_id = operation_id or args.retry_launch
-    if operation_id:
-        argv.append(f"--retry-launch={operation_id}")
-    else:
+    if launch_attempted and not operation_id:
+        # A launch without an operation ID cannot be replayed safely: a fresh launch could start a second
+        # worktree and agent. Only show how to find out what exists.
         print(
-            "[RECOVERY] Orca returned no operation ID. Check `orca worktree ps` on the remote environment first: "
-            "the agent may already be running.",
+            "[RECOVERY] Orca returned no operation ID, so the agent may already be running. Do NOT relaunch "
+            f"blindly; look for worktree '{wt_name}' first:",
             file=sys.stderr,
         )
+        print(f"  {_format_command([ctx.orca_exe or 'orca', 'worktree', 'ps', '--environment', ctx.orca_env, '--limit', '15'])}", file=sys.stderr)
+        print(f"  {_format_command(_script_command('status', '--repo-path', str(ctx.repo.repo_root)))}", file=sys.stderr)
+        if issue_num:
+            print(
+                f"[RECOVERY] Only if no such worktree exists, dispatch again with --issue {issue_num} --name {wt_name}.",
+                file=sys.stderr,
+            )
+        return
+
+    argv = _script_command(
+        "dispatch", *(["--issue", issue_num] if issue_num else ["--no-issue"]), "--name", wt_name,
+        f"--repo-path={ctx.repo.repo_root}",
+    )  # fmt: skip
+    # Pin everything the replay must repeat byte for byte (resolved values, not the auto-discovery inputs).
+    pinned = {
+        "mirror_base_branch": ctx.mirror_base_branch, "orca_env": ctx.orca_env, "orca_repo": ctx.orca_repo,
+        "agent": ctx.agent,
+    }  # fmt: skip
+    for flag in (
+        "local_branch", "mirror_remote", "github_remote", "github_repo", "label", "model", "effort", "surface",
+        "mirror_base_branch", "orca_env", "orca_repo", "agent",
+    ):  # fmt: skip
+        value = pinned.get(flag) or getattr(args, flag, "")
+        if value:
+            argv.append(f"--{flag.replace('_', '-')}={value}")
+    if args.title_file:
+        argv.append(f"--title-file={Path(args.title_file).resolve()}")
+    elif "\n" in title:
+        argv.append(f"--title-file={ctx.write_outbox('dispatch-title', title)}")
+    else:
+        argv.append(f"--title={title}")
+    if args.body_file:
+        argv.append(f"--body-file={Path(args.body_file).resolve()}")
+    else:  # inline or stdin: the sanitized body goes to a file, which survives any shell's quoting rules
+        argv.append(f"--body-file={ctx.write_outbox('dispatch-body', body)}")
+    if args.allow_orca_repo_mismatch:
+        argv.append("--allow-orca-repo-mismatch")
+    if operation_id:
+        argv.append(f"--retry-launch={operation_id}")
     print(f"[RECOVERY] Retry without creating another Issue:\n  {_format_command(argv)}", file=sys.stderr)
-    if args.stdin:
-        print("[RECOVERY] Pipe the same task body to stdin again.", file=sys.stderr)
 
 
-def _report_launch(ctx: HandoffContext, stdout: str, requested_surface: str) -> None:
+def _report_launch(ctx: HandoffContext, parsed: Any, requested_surface: str) -> None:
     """Print session ID and real branch, and warn only when a chat request really became a terminal."""
 
     def _obj(value: Any) -> dict[str, Any]:
         return value if isinstance(value, dict) else {}
 
-    try:
-        result = _obj(_obj(json.loads(stdout)).get("result"))
-    except ValueError:
+    if not isinstance(parsed, dict):
         print("[WARN] Orca did not return JSON; find the session with `orca agent list`.", file=sys.stderr)
         return
+    result = _obj(parsed.get("result"))
     launch = _obj(result.get("launch"))
     outcome = _obj(launch.get("outcome"))
     worktree = _obj(result.get("worktree"))
@@ -740,21 +1027,23 @@ def _report_launch(ctx: HandoffContext, stdout: str, requested_surface: str) -> 
         branch = branch[len("refs/heads/") :]
 
     if session:
-        print(f"[OK] SESSION_ID={safe_display(session)}  (pass to `read`/`reply`/`approve` as --session)")
+        print(f"[OK] SESSION_ID={_one_line(session)}  (pass to `read`/`reply`/`approve` as --session)")
     if branch:
-        print(f"[OK] BRANCH={safe_display(branch)}  (pass to `sync_mirror.py preview --branch`)")
+        print(f"[OK] BRANCH={_one_line(branch)}  (pass to `sync_mirror.py preview --branch`)")
     else:
         print("[NOTE] Orca did not report the branch; it may carry a configured prefix. Check `status` before previewing.")
+    _print_request_id(parsed, ctx)
 
     # Orca reports a chat as "structured"; hosts older than that only return agentTerminalHandle.
     if requested_surface == "chat" and (kind == "terminal" or (not kind and legacy_handle)):
         detail = str(_obj(launch.get("receipt")).get("detail") or "older Orca host")
         target = handle or legacy_handle
         print(
-            f"[WARN] Requested --surface chat, but Orca launched a terminal agent (handle={safe_display(target)}; "
-            f"detail={redact_for_display(detail)}). `reply`/`approve` cannot reach it; use "
-            f"`orca orchestration send --on {ctx.orca_env} --to {safe_display(target)} --subject <s> --body <text>`, "
-            "or relaunch with a chat-capable agent.",
+            f"[WARN] Requested --surface chat, but Orca launched a terminal agent (handle={_one_line(target)}; "
+            f"detail={redact_for_display(detail)}). `reply`/`approve` cannot reach it. Write the sanitized message to "
+            f"a file and use `orca orchestration send --on {ctx.orca_env} --to {_one_line(target)} --type handoff "
+            "--subject <subject> --body-file <sanitized-message-file>` (the default --type status never wakes the "
+            "agent), or relaunch with a chat-capable agent.",
             file=sys.stderr,
         )
     elif not session and kind != "terminal":
@@ -764,7 +1053,119 @@ def _report_launch(ctx: HandoffContext, stdout: str, requested_surface: str) -> 
         )
 
 
+def _assert_remote_base_branch(ctx: HandoffContext) -> None:
+    """The base branch must exist on the mirror before anything is created (Orca branches from it)."""
+    target = ctx.mirror.get("remote") or (f"https://github.com/{ctx.github_repo}.git" if ctx.github_repo else "")
+    if not target:
+        raise ConfigError(
+            "Cannot verify the base branch: no mirror remote or GitHub repo is known. "
+            "Pass --mirror-remote or --github-repo. Nothing was created."
+        )
+    try:
+        tip = ls_remote_branch(ctx.repo.repo_root, target, ctx.mirror_base_branch)
+    except GitError as exc:
+        raise Gemini2OrcaError(f"{exc} Nothing was created.") from exc
+    if not tip:
+        raise ConfigError(
+            f"Base branch '{ctx.mirror_base_branch}' does not exist on '{strip_url_credentials(target)}' "
+            f"(resolved from {ctx.targets.mirror_base_branch_source}). Pass --mirror-base-branch with an existing "
+            "branch. Nothing was created."
+        )
+
+
+def _build_worktree_argv(
+    ctx: HandoffContext, args: argparse.Namespace, wt_name: str, prompt: str, issue_num: str
+) -> list[str]:
+    argv = [
+        ctx.orca_exe or "orca",
+        "worktree",
+        "create",
+        "--environment",
+        ctx.orca_env,
+        "--repo",
+        ctx.orca_repo,
+        "--base-branch",
+        ctx.mirror_base_branch,
+        "--name",
+        wt_name,
+        "--agent",
+        ctx.agent,
+        "--surface",
+        args.surface,
+        f"--prompt={prompt}",
+        "--no-parent",
+        "--json",
+    ]
+    if issue_num:
+        argv.extend(["--issue", issue_num])
+    if args.model:
+        argv.extend(["--model", args.model])
+    if args.effort:
+        argv.extend(["--effort", args.effort])
+    if args.retry_launch:
+        argv.extend(["--retry-launch", args.retry_launch])
+    return argv
+
+
+def _assert_command_line_budget(
+    ctx: HandoffContext, args: argparse.Namespace, title: str, body: str, issue_num: str, wt_name: str
+) -> None:
+    """On Windows, prove the launch fits on one command line *with* the final Issue number and URL."""
+    if sys.platform != "win32" or args.issue_only:
+        return
+    reserve = issue_num or _ISSUE_NUMBER_RESERVE
+    url = f"https://github.com/{ctx.github_repo or 'owner/repo'}/issues/{reserve}"
+    name = wt_name if (args.name or issue_num) else f"fix-issue-{reserve}-{make_slug(title)}"
+    prompt = _build_dispatch_prompt(ctx, title, body, reserve, url)
+    length = _windows_command_line_length(_build_worktree_argv(ctx, args, name, prompt, reserve))
+    if length > WINDOWS_COMMAND_LINE_BUDGET:
+        raise ConfigError(
+            f"The launch command would be {length} characters, more than Windows allows "
+            f"({WINDOWS_COMMAND_LINE_BUDGET}). Shorten the task body. Nothing was created."
+        )
+
+
+def _create_issue(ctx: HandoffContext, title: str, body: str) -> tuple[str, str]:
+    """Create the Issue on github.com/<github_repo> and prove the returned URL belongs to that repository."""
+    _ensure_label(ctx)
+    fd, tmp_name = tempfile.mkstemp(prefix="g2o_issue_", suffix=".md")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(body)
+        ic = _run_gh(
+            ctx.gh_exe,
+            ["issue", "create", "--repo", ctx.github_repo, "--title", title, "--body-file", str(tmp_path), "--label", ctx.label],
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    if ic.returncode != 0:
+        raise Gemini2OrcaError(
+            f"gh issue create failed (exit {ic.returncode}): {redact_for_display((ic.stderr or ic.stdout).strip())}"
+        )
+    m = re.search(r"https://github\.com/([^/\s]+)/([^/\s]+)/issues/(\d+)", ic.stdout)
+    if not m:
+        raise Gemini2OrcaError(
+            f"gh issue create succeeded but did not return an issue URL: {redact_for_display(ic.stdout.strip())}"
+        )
+    owner_repo = f"{m.group(1)}/{m.group(2)}"
+    if owner_repo.lower() != ctx.github_repo.lower():
+        raise Gemini2OrcaError(
+            f"gh created the Issue at {safe_display(m.group(0))}, which is not in github.com/{ctx.github_repo}. "
+            "Inspect it and close it manually; no Orca agent was launched."
+        )
+    issue_num = m.group(3)
+    # Same spelling as a later `--issue <N>` replay, which must repeat the prompt byte for byte.
+    return issue_num, f"https://github.com/{ctx.github_repo}/issues/{issue_num}"
+
+
 def cmd_dispatch(ctx: HandoffContext, args: argparse.Namespace) -> int:
+    # Contradictory flags fail before anything else.
+    if args.no_issue and args.issue_only:
+        raise ConfigError("--no-issue and --issue-only contradict each other (one skips the Issue, one only creates it).")
+    if args.no_issue and args.issue:
+        raise ConfigError("--no-issue and --issue contradict each other.")
+
     title = _read_text_input(args.title or "", args.title_file or "", False, "title").strip()
     if not title:
         raise ConfigError("dispatch requires --title or --title-file.")
@@ -807,18 +1208,21 @@ def cmd_dispatch(ctx: HandoffContext, args: argparse.Namespace) -> int:
     if ctx.cfg.merged.get("dispatch_extra_instructions"):
         ctx.check_text_safe(str(ctx.cfg.merged["dispatch_extra_instructions"]), "dispatch_extra_instructions", max_len=4000)
 
-    # Gate 2 (P0 fix): preflight Orca readiness & unique repo match BEFORE creating a GitHub Issue!
+    # Gate 2: Orca readiness, unique repo match and the remote base branch BEFORE creating a GitHub Issue.
     if not args.issue_only:
         ctx.assert_orca_ready()
         ctx.assert_orca_repo_ready()
         ctx.assert_remote_target_ready()
+        _assert_remote_base_branch(ctx)
 
     issue_url = f"https://github.com/{ctx.github_repo}/issues/{issue_num}" if (issue_num and ctx.github_repo) else ""
 
-    # Gate 3: sanitize pre-issue assembled prompt before touching GitHub
+    # Gate 3: sanitize the assembled prompt and reserve room for the final Issue number before touching GitHub.
     prelim_prompt = _build_dispatch_prompt(ctx, title, body, issue_num, issue_url)
     ctx.check_text_safe(prelim_prompt, "FullPrompt")
+    _assert_command_line_budget(ctx, args, title, body, issue_num, wt_name)
 
+    issue_created = False
     if not args.no_issue and not issue_num:
         if not ctx.github_repo:
             raise ConfigError(
@@ -830,54 +1234,11 @@ def cmd_dispatch(ctx: HandoffContext, args: argparse.Namespace) -> int:
             )
         if args.dry_run:
             print(f"[DRY-RUN] Would ensure label '{ctx.label}' and create GitHub Issue on {ctx.github_repo}:")
-            print(f"  Title       : {title}")
+            print(f"  Title       : {_one_line(title)}")
             print(f"  Body length : {len(body)} chars (sanitization passed)")
         else:
-            run_cmd(
-                [
-                    ctx.gh_exe,
-                    "label",
-                    "create",
-                    ctx.label,
-                    "--repo",
-                    ctx.github_repo,
-                    "--color",
-                    "0E8A16",
-                    "--description",
-                    "Tasks dispatched from local Verifier to remote Orca",
-                    "--force",
-                ],
-                check=True,
-            )
-            fd, tmp_name = tempfile.mkstemp(prefix="g2o_issue_", suffix=".md")
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                    fh.write(body)
-                ic = run_cmd(
-                    [
-                        ctx.gh_exe,
-                        "issue",
-                        "create",
-                        "--repo",
-                        ctx.github_repo,
-                        "--title",
-                        title,
-                        "--body-file",
-                        str(tmp_path),
-                        "--label",
-                        ctx.label,
-                    ],
-                    check=True,
-                )
-            finally:
-                tmp_path.unlink(missing_ok=True)
-            m = re.search(r"(https://github\.com/[^/\s]+/[^/\s]+/issues/(\d+))", ic.stdout)
-            if not m:
-                raise Gemini2OrcaError(f"gh issue create succeeded but did not return an issue URL: {ic.stdout.strip()}")
-            issue_num = m.group(2)
-            # Same spelling as a later `--issue <N>` replay, which must repeat the prompt byte for byte.
-            issue_url = f"https://github.com/{ctx.github_repo}/issues/{issue_num}"
+            issue_num, issue_url = _create_issue(ctx, title, body)
+            issue_created = True
             if not args.name:
                 wt_name = validate_branch_name(f"fix-issue-{issue_num}-{make_slug(title)}", "name")
             print(f"[OK] Created GitHub Issue #{issue_num}: {issue_url}")
@@ -886,42 +1247,47 @@ def cmd_dispatch(ctx: HandoffContext, args: argparse.Namespace) -> int:
         print("[DONE] --issue-only set; skipped Orca worktree launch.")
         return 0
 
+    progress = {"launch_attempted": False, "operation_id": ""}
+    try:
+        return _launch_worktree(ctx, args, title, body, issue_num, issue_url, wt_name, progress)
+    except BaseException:
+        if issue_created or progress["launch_attempted"] or args.retry_launch:
+            try:
+                _print_launch_recovery(
+                    ctx,
+                    args,
+                    wt_name=wt_name,
+                    issue_num=issue_num,
+                    issue_url=issue_url,
+                    title=title,
+                    body=body,
+                    launch_attempted=bool(progress["launch_attempted"]),
+                    operation_id=str(progress["operation_id"]),
+                )
+            except Exception as rec_exc:  # never let the recovery hint hide the original failure
+                print(f"[RECOVERY] Could not prepare the retry command: {redact_for_display(str(rec_exc))}", file=sys.stderr)
+        raise
+
+
+def _launch_worktree(
+    ctx: HandoffContext,
+    args: argparse.Namespace,
+    title: str,
+    body: str,
+    issue_num: str,
+    issue_url: str,
+    wt_name: str,
+    progress: dict[str, Any],
+) -> int:
+    """Everything after the Issue exists; any failure in here is reported with [RECOVERY] steps."""
     full_prompt = _build_dispatch_prompt(ctx, title, body, issue_num, issue_url)
     ctx.check_text_safe(full_prompt, "FullPrompt")
-
-    orca_args = [
-        ctx.orca_exe,
-        "worktree",
-        "create",
-        "--environment",
-        ctx.orca_env,
-        "--repo",
-        ctx.orca_repo,
-        "--base-branch",
-        ctx.mirror_base_branch,
-        "--name",
-        wt_name,
-        "--agent",
-        ctx.agent,
-        "--surface",
-        args.surface,
-        f"--prompt={full_prompt}",
-        "--no-parent",
-        "--json",
-    ]
-    if issue_num:
-        orca_args.extend(["--issue", issue_num])
-    if args.model:
-        orca_args.extend(["--model", args.model])
-    if args.effort:
-        orca_args.extend(["--effort", args.effort])
-    if args.retry_launch:
-        orca_args.extend(["--retry-launch", args.retry_launch])
+    orca_args = _build_worktree_argv(ctx, args, wt_name, full_prompt, issue_num)
 
     if args.dry_run:
         print(f"[DRY-RUN] Would launch Orca worktree on environment '{ctx.orca_env}':")
         print(f"  Repo        : {ctx.orca_repo}")
-        print(f"  BaseBranch  : {ctx.mirror_base_branch}")
+        print(f"  BaseBranch  : {ctx.mirror_base_branch} ({ctx.targets.mirror_base_branch_source})")
         print(f"  Worktree    : {wt_name}")
         print(f"  Agent       : {ctx.agent} (surface={args.surface})")
         print(f"  Issue       : #{issue_num}" if issue_num else "  Issue       : <none>")
@@ -932,16 +1298,16 @@ def cmd_dispatch(ctx: HandoffContext, args: argparse.Namespace) -> int:
         f"[orca] Launching worktree '{wt_name}' on '{ctx.orca_env}' "
         f"({ctx.orca_repo}, base={ctx.mirror_base_branch}) with agent '{ctx.agent}' (surface={args.surface}) ..."
     )
-    try:
-        res = run_cmd(orca_args, check=False)
-    except BaseException:
-        _print_launch_recovery(args, wt_name, issue_num, issue_url, "")
-        raise
-    _print_tool_output(res)
-    if res.returncode != 0:
-        _print_launch_recovery(args, wt_name, issue_num, issue_url, _find_operation_id(res.stdout))
-        raise Gemini2OrcaError(f"orca worktree create failed (exit {res.returncode}).")
-    _report_launch(ctx, res.stdout, args.surface)
+    progress["launch_attempted"] = True
+    res = run_cmd(orca_args, check=False)
+    parsed = _parse_json(res.stdout)
+    failed = _envelope_failed(res, parsed)
+    _print_tool_output(res, failed=failed)
+    if failed:
+        progress["operation_id"] = _find_operation_id(res.stdout)
+        reason = f"exit {res.returncode}" if res.returncode != 0 else "ok: false"
+        raise Gemini2OrcaError(f"orca worktree create failed ({reason}). {_envelope_error(parsed)}".rstrip())
+    _report_launch(ctx, parsed, args.surface)
     return 0
 
 
@@ -962,9 +1328,15 @@ def cmd_read(ctx: HandoffContext, args: argparse.Namespace) -> int:
     if args.json:
         cmd.append("--json")
     res = run_cmd(cmd, check=False)
-    _print_tool_output(res)
-    if res.returncode != 0:
-        raise Gemini2OrcaError(f"orca agent read failed (exit {res.returncode}).")
+    parsed = _parse_json(res.stdout)
+    failed = _envelope_failed(res, parsed)
+    if args.json and not failed and parsed is None:
+        raise Gemini2OrcaError("orca agent read --json did not return JSON.")
+    # With --json, stdout carries nothing but the (valid) JSON document.
+    _print_tool_output(res, failed=failed)
+    if failed:
+        reason = f"exit {res.returncode}" if res.returncode != 0 else "ok: false"
+        raise Gemini2OrcaError(f"orca agent read failed ({reason}). {_envelope_error(parsed)}".rstrip())
     return 0
 
 
@@ -1000,14 +1372,100 @@ def _send_agent_message(
     if retry_request:
         cmd.extend(["--retry-request", retry_request])
     res = run_cmd(cmd, check=False)
-    _print_tool_output(res)
-    if res.returncode != 0:
+    parsed = _parse_json(res.stdout)
+    failed = _envelope_failed(res, parsed)
+    _print_tool_output(res, failed=failed)
+    if failed:
         hint = ""
         combined = f"{res.stdout}\n{res.stderr}".lower()
         if "terminal" in combined:
-            hint = " (Hint: terminal agents reject `orca agent send`; use `orca orchestration send --on <env> --to <terminal handle> --subject <s> --body <text>`.)"
-        raise Gemini2OrcaError(f"orca agent send ({label}) failed (exit {res.returncode}).{hint}")
+            message_file = ctx.write_outbox(label, text)
+            fallback = [
+                "orca", "orchestration", "send", "--on", ctx.orca_env, "--to", "<terminal handle>", "--type", "handoff",
+                "--subject", f"gemini2orca {label}", "--body-file", str(message_file),
+            ]  # fmt: skip
+            hint = (
+                " (Hint: terminal agents reject `orca agent send`. The sanitized message was saved; send it to the "
+                f"terminal handle that `orca agent show` lists with: {_format_command(fallback)} "
+                "— keep --type handoff (or question): the default type status never wakes the agent.)"
+            )
+        reason = f"exit {res.returncode}" if res.returncode != 0 else "ok: false"
+        raise Gemini2OrcaError(f"orca agent send ({label}) failed ({reason}).{hint}")
+    _print_request_id(parsed, ctx)
     return 0
+
+
+def _validate_request_id(value: str) -> str:
+    return validate_safe_token(value, "request_id", _REQUEST_ID_RE)
+
+
+def _wait_status(parsed: Any) -> str:
+    result = parsed.get("result") if isinstance(parsed, dict) else None
+    if not isinstance(result, dict):
+        return ""
+    for holder in (result, result.get("wait"), result.get("outcome")):
+        if isinstance(holder, dict):
+            for key in ("status", "state", "kind"):
+                if isinstance(holder.get(key), str) and holder[key].strip():
+                    return holder[key].strip()
+    return ""
+
+
+def cmd_wait(ctx: HandoffContext, args: argparse.Namespace) -> int:
+    """Bounded `orca agent wait`: exit 0 done, 2 still running when the budget ran out, 1 otherwise."""
+    ctx.assert_orca_ready()
+    request_id = _validate_request_id(args.request_id)
+    cap = max(1, min(int(args.max_timeout), WAIT_HARD_MAX_TIMEOUT))
+    budget = max(1, min(int(args.timeout), cap))
+    if budget != args.timeout or cap != args.max_timeout:
+        print(f"[wait] Timeout clamped to {budget}s (allowed 1..{cap}s, hard limit {WAIT_HARD_MAX_TIMEOUT}s).", file=sys.stderr)
+
+    deadline = time.monotonic() + budget
+    left = budget
+    while True:
+        # Orca waits at most ORCA_WAIT_CALL_MAX seconds per call; longer budgets are served in slices.
+        chunk = max(1, min(left, ORCA_WAIT_CALL_MAX, math.ceil(deadline - time.monotonic())))
+        res = run_cmd(
+            [ctx.orca_exe, "agent", "wait", request_id, "--environment", ctx.orca_env, "--timeout", str(chunk), "--json"],
+            check=False,
+            timeout=chunk + 60,
+        )
+        left -= chunk
+        parsed = _parse_json(res.stdout)
+        status = _wait_status(parsed)
+        timed_out = res.returncode == ORCA_WAIT_TIMED_OUT_EXIT or status == "timed_out"
+        if not (isinstance(parsed, dict) and parsed.get("ok") is not False and timed_out):
+            break
+        if left < 1 or deadline - time.monotonic() < 1:
+            break
+
+    if not isinstance(parsed, dict):
+        if args.json:  # keep stdout free of anything that is not JSON
+            print(redact_for_display(f"{res.stdout}\n{res.stderr}").strip(), file=sys.stderr)
+        else:
+            _print_tool_output(res, failed=True)
+        raise Gemini2OrcaError(f"orca agent wait did not return a JSON result (exit {res.returncode}).")
+    failed_envelope = parsed.get("ok") is False
+    if args.json:
+        print(safe_json_dumps(redact_json_strings(parsed) if failed_envelope else parsed))
+    else:
+        _print_tool_output(res, failed=failed_envelope or res.returncode not in (0, ORCA_WAIT_TIMED_OUT_EXIT))
+    if failed_envelope:
+        print(f"[ERROR] orca agent wait failed: {_envelope_error(parsed) or 'ok: false'}", file=sys.stderr)
+        return 1
+    if res.returncode == 0:
+        code, status = 0, status or "done"
+    elif timed_out:
+        code, status = ORCA_WAIT_TIMED_OUT_EXIT, "timed_out"
+    else:
+        code, status = 1, status or f"exit-{res.returncode}"
+    if not args.json:
+        print(f"WAIT_STATUS={_one_line(status)}")
+        if code == 0:
+            print("[NEXT] Read the reply: orca_handoff.py read --session <session> --limit 5")
+        elif code == ORCA_WAIT_TIMED_OUT_EXIT:
+            print(f"[NEXT] Still running after {budget}s; run `wait --request-id {request_id}` again later.")
+    return code
 
 
 def cmd_reply(ctx: HandoffContext, args: argparse.Namespace) -> int:
@@ -1025,6 +1483,86 @@ def cmd_reply(ctx: HandoffContext, args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         label="reply",
     )
+
+
+_GITLINK_MODE = "160000"
+
+
+def _commit_exists(repo_root: Path, sha: str) -> bool:
+    return run_git(repo_root, ["cat-file", "-e", f"{sha}^{{commit}}"], check=False).returncode == 0
+
+
+def _recompute_skipped_paths(ctx: HandoffContext, base_sha: str, verified_sha: str) -> list[str]:
+    """Paths of base..verified that a preview would not apply (pull-skipped or submodule pointers).
+
+    Lets an explicit `--verified-sha ... --base-sha ...` approval list the untested paths without relying
+    on a preview record.
+    """
+    root = ctx.repo.repo_root
+    for label, sha in (("--base-sha", base_sha), ("--verified-sha", verified_sha)):
+        if not _commit_exists(root, sha):
+            raise ConfigError(
+                f"{label} {sha[:12]} is not available locally. Fetch the feature branch first "
+                "(e.g. `sync_mirror.py review --branch <feat>`), then approve again."
+            )
+    if run_git(root, ["merge-base", "--is-ancestor", base_sha, verified_sha], check=False).returncode != 0:
+        raise ConfigError(f"--base-sha {base_sha[:12]} is not an ancestor of --verified-sha {verified_sha[:12]}.")
+    raw = run_git(
+        root,
+        ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--no-color", "--no-ext-diff",
+         "--no-textconv", base_sha, verified_sha],
+        binary=True,
+    ).stdout  # fmt: skip
+    patterns = compile_path_patterns(for_pull=True, extra_patterns=ctx.cfg.extra_blocked_paths)
+    tokens = raw.split(b"\x00")
+    skipped: list[str] = []
+    for meta, raw_path in zip(tokens[0::2], tokens[1::2]):
+        fields = meta.decode("ascii", errors="replace").lstrip(":").split()
+        path = raw_path.decode("utf-8", errors="surrogateescape")
+        undecodable = path != raw_path.decode("utf-8", errors="replace")
+        gitlink = len(fields) >= 2 and _GITLINK_MODE in fields[:2]
+        if gitlink or undecodable or is_blocked_path(path, patterns):
+            skipped.append(path.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace"))
+    return skipped
+
+
+def _validated_preview(ctx: HandoffContext, preview: dict[str, Any] | None) -> dict[str, Any]:
+    """A preview record that may vouch for an approval: active, same base branch, worktree still present."""
+    if not preview:
+        raise ConfigError(
+            f"--from-preview requested, but no active preview transaction exists at '{ctx.repo.git_dir / 'gemini2orca-preview.json'}'. "
+            "Run `sync_mirror.py preview --branch <feat> --apply` first or pass --verified-sha explicitly."
+        )
+    state = preview.get("state")
+    if state is None or not str(state).strip():
+        raise ConfigError(
+            "The preview record has no 'state', so it cannot prove a completed preview. "
+            "Run `sync_mirror.py discard` and preview again."
+        )
+    if str(state).strip() != "active":
+        raise ConfigError(
+            f"The preview was interrupted (state={_one_line(str(state))}) and proves nothing. "
+            "Run `sync_mirror.py discard` and preview again."
+        )
+    recorded_base_branch = str(preview.get("mirror_base_branch") or "").strip()
+    if recorded_base_branch and recorded_base_branch != ctx.mirror_base_branch:
+        raise ConfigError(
+            f"The preview was made against base branch '{_one_line(recorded_base_branch)}', but this approval "
+            f"targets '{ctx.mirror_base_branch}'. Pass --mirror-base-branch {_one_line(recorded_base_branch)} "
+            "or preview again."
+        )
+    if preview.get("mode") == "isolated_worktree":
+        wt_path = str(preview.get("worktree_path") or "").strip()
+        if not wt_path or not os.path.isdir(wt_path):
+            raise ConfigError(
+                f"The isolated preview worktree '{_one_line(wt_path)}' no longer exists, so the tested state is gone. "
+                "Run `sync_mirror.py discard` and preview again."
+            )
+    for key in ("feature_sha", "base_sha"):
+        recorded = str(preview.get(key) or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", recorded):
+            raise ConfigError(f"Preview record has no full {key}; run `sync_mirror.py discard` and preview again.")
+    return preview
 
 
 def cmd_approve(ctx: HandoffContext, args: argparse.Namespace) -> int:
@@ -1045,18 +1583,9 @@ def cmd_approve(ctx: HandoffContext, args: argparse.Namespace) -> int:
     preview = _read_preview_state(ctx.repo.git_dir)
     preview_branch = ""
     if args.from_preview:
-        if not preview:
-            raise ConfigError(
-                f"--from-preview requested, but no active preview transaction exists at '{ctx.repo.git_dir / 'gemini2orca-preview.json'}'. "
-                "Run `sync_mirror.py preview --branch <feat> --apply` first or pass --verified-sha explicitly."
-            )
-        state = str(preview.get("state") or "active")
-        if state != "active":
-            raise ConfigError(f"The preview was interrupted (state={state}) and proves nothing. Run `sync_mirror.py discard` and preview again.")
+        preview = _validated_preview(ctx, preview)
         for field_name, explicit, key in (("verified-sha", verified_sha, "feature_sha"), ("base-sha", base_sha, "base_sha")):
             recorded = str(preview.get(key) or "").strip().lower()
-            if not re.fullmatch(r"[0-9a-f]{40}", recorded):
-                raise ConfigError(f"Preview record has no full {key}; run `sync_mirror.py discard` and preview again.")
             if explicit and explicit != recorded:
                 raise ConfigError(
                     f"--from-preview conflicts with --{field_name}: preview has {recorded}, you passed {explicit}. "
@@ -1070,8 +1599,12 @@ def cmd_approve(ctx: HandoffContext, args: argparse.Namespace) -> int:
     skipped: list[str] = []
     if preview and str(preview.get("feature_sha") or "").lower() == verified_sha:
         skipped = [str(p) for p in preview.get("skipped_paths") or []]
+    if base_sha and not args.from_preview:
+        for path in _recompute_skipped_paths(ctx, base_sha, verified_sha):
+            if path not in skipped:
+                skipped.append(path)
     if skipped and not args.ack_skipped:
-        shown = "\n".join(f"  [SKIP] {safe_display(p)}" for p in skipped[:40])
+        shown = "\n".join(f"  [SKIP] {_one_line(p)}" for p in skipped[:40])
         raise ConfigError(
             f"Commit {verified_sha[:12]} contains {len(skipped)} protected path(s) that were never applied or tested locally:\n"
             f"{shown}\nInspect each one with `git show {verified_sha}:<path>`, then pass --ack-skipped to approve anyway."
@@ -1098,7 +1631,7 @@ def cmd_approve(ctx: HandoffContext, args: argparse.Namespace) -> int:
     if base_sha:
         sha_header += f" (base SHA: `{base_sha}`)"
     if preview_branch:
-        sha_header += f" (branch: `{preview_branch}`)"
+        sha_header += f" (branch: {safe_json_dumps(preview_branch, indent=None)})"
 
     skipped_lines: list[str] = []
     if skipped:
@@ -1106,7 +1639,8 @@ def cmd_approve(ctx: HandoffContext, args: argparse.Namespace) -> int:
         skipped_lines = [
             "",
             f"以下 {len(skipped)} 个受保护路径包含在该提交中，但未在本地应用或测试，仅经人工查看确认（--ack-skipped）：",
-            *(f"- `{safe_display(p)}`" for p in visible),
+            # One JSON string per line: a newline or backtick inside a file name cannot break the message.
+            *(f"- {safe_json_dumps(p, indent=None)}" for p in visible),
         ]
         if len(visible) < len(skipped):
             skipped_lines.append(f"- （另有 {len(skipped) - len(visible)} 个路径未列出）")
@@ -1161,6 +1695,11 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--orca-repo", default="", help="Remote Orca repo selector (id:... or name:...)")
     common.add_argument("--agent", default="", help="Remote Orca agent (default: claude)")
     common.add_argument("--label", default="", help="GitHub Issue label (default: orca-fix)")
+    common.add_argument(
+        "--allow-orca-repo-mismatch",
+        action="store_true",
+        help="Proceed although the Orca repo identifies itself as a different GitHub project than github_repo",
+    )
 
     parser = argparse.ArgumentParser(
         prog="orca_handoff.py",
@@ -1170,10 +1709,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", parents=[common], help="Inspect Python/Git/Orca/gh login state and repo mode")
     p_doc.add_argument("--json", action="store_true", help="Emit JSON summary")
-    p_doc.add_argument("--strict", action="store_true", help="Exit non-zero if Orca runtime/env/repo is not ready")
+    p_doc.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero unless every check passes (remote env/repo probed, no identity conflict, gitleaks "
+        "runnable when enabled, Python started with -I, no GEMINI2ORCA_ALLOW_REPO_PYTHON)",
+    )
 
     sub.add_parser("status", parents=[common], help="Show Orca runtime, remote worktrees, active preview, and open issues")
-    sub.add_parser("ensure-label", parents=[common], help="Ensure the configured GitHub Issue label exists")
+    p_label = sub.add_parser("ensure-label", parents=[common], help="Ensure the configured GitHub Issue label exists")
+    p_label.add_argument("--force", action="store_true", help="Overwrite an existing label's color and description")
 
     p_disp = sub.add_parser("dispatch", parents=[common], help="Sanitize & dispatch a feature-branch task to remote Orca")
     p_disp.add_argument("--title", default="", help="Task / Issue title")
@@ -1208,7 +1753,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_app = sub.add_parser("approve", parents=[common], help="Send SHA-bound approval instructing Orca to merge & close")
     p_app.add_argument("--session", required=True, help="Orca session ID")
     p_app.add_argument("--verified-sha", default="", help="Exact remote feature-branch commit SHA verified locally (full 40 characters, or an abbreviation that resolves locally)")
-    p_app.add_argument("--base-sha", default="", help="Optional base commit SHA used during verification")
+    p_app.add_argument(
+        "--base-sha",
+        default="",
+        help="Base commit SHA used during verification; with --verified-sha the skipped protected paths are "
+        "recomputed from base..verified without a preview record",
+    )
     p_app.add_argument("--from-preview", action="store_true", help="Read verified_sha/base_sha from active preview transaction")
     p_app.add_argument("--ack-skipped", action="store_true", help="Confirm you inspected the protected paths that the preview skipped")
     p_app.add_argument("--issue", default="", help="GitHub Issue number to close")
@@ -1218,6 +1768,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--now", action="store_true", help="Steer running turn immediately (--now)")
     p_app.add_argument("--retry-request", default="", help="Idempotent --retry-request ID")
     p_app.add_argument("--dry-run", action="store_true", help="Validate & sanitize without sending")
+
+    p_wait = sub.add_parser(
+        "wait", parents=[common], help="Wait (bounded) for the turn that took a reply/approve message to finish"
+    )
+    p_wait.add_argument("--request-id", required=True, help="REQUEST_ID printed by dispatch/reply/approve")
+    p_wait.add_argument(
+        "--timeout", type=int, default=WAIT_DEFAULT_TIMEOUT, help=f"Seconds to wait (default: {WAIT_DEFAULT_TIMEOUT})"
+    )
+    p_wait.add_argument(
+        "--max-timeout",
+        type=int,
+        default=WAIT_DEFAULT_MAX_TIMEOUT,
+        help=f"Upper bound for --timeout (default: {WAIT_DEFAULT_MAX_TIMEOUT}, never above {WAIT_HARD_MAX_TIMEOUT})",
+    )
+    p_wait.add_argument("--json", action="store_true", help="Emit Orca's JSON result only")
 
     return parser
 
@@ -1236,10 +1801,11 @@ def main(argv: list[str] | None = None) -> int:
             "read": cmd_read,
             "reply": cmd_reply,
             "approve": cmd_approve,
+            "wait": cmd_wait,
         }
         return handlers[args.command](ctx, args)
     except (Gemini2OrcaError, OSError, UnicodeError) as exc:
-        print(f"[ERROR] {redact_diagnostics(str(exc))}", file=sys.stderr)
+        print(f"[ERROR] {redact_for_display(str(exc))}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("[ERROR] Interrupted.", file=sys.stderr)

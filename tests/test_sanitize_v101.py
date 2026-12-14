@@ -240,8 +240,9 @@ class TestGitleaks(unittest.TestCase):
         return calls
 
     def test_outcomes(self) -> None:
-        self.assertEqual(self._run("8.21.2", RunResult(0, "", ""))[-1][1:3], ["dir", "tree"])
-        self.assertEqual(self._run("8.18.4", RunResult(0, "", ""))[-1][1:5], ["detect", "--no-git", "--source", "tree"])
+        tree = os.path.abspath("tree")  # the scan runs in a private directory, so the target is absolute
+        self.assertEqual(self._run("8.21.2", RunResult(0, "", ""))[-1][1:3], ["dir", tree])
+        self.assertEqual(self._run("8.18.4", RunResult(0, "", ""))[-1][1:5], ["detect", "--no-git", "--source", tree])
         with self.assertRaisesRegex(SecurityError, "detected potential secret"):
             self._run("8.21.2", RunResult(42, "", ""))
         for code in (1, 2, 126):

@@ -13,14 +13,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import re
 import shutil
+import tempfile
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
-from common import ConfigError, SecurityError, redact_diagnostics, run_cmd, safe_display
+from common import (
+    ConfigError,
+    SecurityError,
+    config_file_present,
+    load_global_config,
+    loads_strict_json,
+    redact_diagnostics,
+    run_cmd,
+    safe_display,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -33,6 +45,8 @@ DEFAULT_PUSH_BLOCKED_PATHS: tuple[str, ...] = (
     # Everything starting with ".env" (files and directories) except the published templates.
     r"(^|/)\.env(?!\.(?:example|sample|template)$)[^/]*(/|$)",
     r"(^|/)(?!(?:example|sample|template)\.env$)[^/]+\.env" + _BACKUP_SUFFIX + r"$",
+    # `prod.env.local`, `app.env.prod`: an env file with a suffix (templates keep their exemption).
+    r"(^|/)[^/]+\.env\.(?!(?:example|sample|template)$)[^/]+$",
     r"(^|/)secrets?/",
     r"(^|/)data/secrets/",
     r"(^|/)backend/wheels/",
@@ -42,7 +56,8 @@ DEFAULT_PUSH_BLOCKED_PATHS: tuple[str, ...] = (
     r"(^|/)\.(npmrc|pypirc|netrc|git-credentials)" + _BACKUP_SUFFIX + r"$",
     r"(^|/)\.aws/credentials" + _BACKUP_SUFFIX + r"$",
     r"(^|/)\.docker/config\.json$",
-    r"(^|/)credentials?(\.[^/]+)?\.json$",
+    # credentials.json, credentials-prod.json, credentials_backup.json, CREDENTIALS2.JSON (not *example*).
+    r"(^|/)credentials?(?![^/]*(?:example|sample|template))[^/]*\.json$",
     r"(^|/)service[-_]?account[^/]*\.json$",
 )
 
@@ -83,6 +98,9 @@ HIGH_RISK_PREVIEW_PATH_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"(^|/)(scripts?|tools?|bin)/",
         r"(^|/)(alembic/versions|migrations|prisma/migrations|flyway)/",
         r"(^|/)(\.venv|venv|node_modules)/",
+        # Scanner policy: a candidate-supplied gitleaks config or ignore list could silence the scan.
+        r"(^|/)\.gitleaks(\.toml|ignore)$",
+        r"(^|/)\.gitleaks/",
         r"^[^/]+\.(sh|bash|zsh|fish|ps1|psm1|bat|cmd|py|rb|pl)$",
     )
 )
@@ -119,8 +137,9 @@ def is_blocked_path(rel_path: str, patterns: Iterable[re.Pattern[str]]) -> bool:
 
 
 def is_high_risk_preview_path(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/")
-    return any(p.search(norm) for p in HIGH_RISK_PREVIEW_PATH_PATTERNS)
+    """Also matches the name a folding filesystem would use (trailing dot/space, zero-width, full-width)."""
+    variants = _path_variants(rel_path)
+    return any(p.search(v) for p in HIGH_RISK_PREVIEW_PATH_PATTERNS for v in variants)
 
 
 def should_skip_content_scan(rel_path: str, allow_redact_patterns: Iterable[re.Pattern[str]] = ()) -> bool:
@@ -143,18 +162,32 @@ _SOURCE_CODE_PATH_RE = re.compile(
 _IDENTIFIER_EXPR_RE = re.compile(r"^[A-Za-z_$][A-Za-z_$]*(?:[.\[][A-Za-z_$.\[]*)?$")
 _COMMENT_LINE_RE = re.compile(r"^\s*(?:#|//|/?\*|<!--)")
 
-# Avoid false flags on explicit version labels like "v10.0.0.1" or "version 10.1.2.3"
-_VERSION_PREFIX_RE = re.compile(r"(?<![A-Za-z])(?:v|ver|version)[\s:=_-]{0,16}$", re.IGNORECASE)
+# Avoid false flags on explicit version labels like "v10.0.0.1" or "version 10.1.2.3". A bare "v" counts
+# only as a standalone word glued to the number, so `HOST_V=10.1.2.3` or `dev=10.1.2.3` is still flagged.
+_VERSION_PREFIX_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])v|(?<![A-Za-z])ver(?:sion)?[\s:=_-]{0,16})$",
+    re.IGNORECASE,
+)
 
 _PLACEHOLDER_VALUE_RE = re.compile(
     r"^(?:"
     r"example\w*|dummy\w*|changeme|placeholder\w*|your[_-].*|"
     r"test[_-]?(?:key|token|secret|pass(?:word)?)|fake[_-]?.*|"
-    r"replace[_-]?me|\*+|x{3,}|<[^>]+>|\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|"
+    r"replace[_-]?me|\*+|x{3,}|<[^>]+>|\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|\{\{?[^{}]*\}\}?|%\([^)]*\)s|"
     r"null|none|true|false|undefined|empty|redacted|todo|tbd"
     r")$",
     re.IGNORECASE,
 )
+
+
+# UI labels and help text ("Enter your password", "Secret key:") quoted next to a credential key.
+_LABEL_WORD_RE = re.compile(r"(?i)pass(?:word|wd|phrase)?|secret|token|key|credential")
+_LABEL_CHARS_RE = re.compile(r"[A-Za-z][A-Za-z '.:()/-]*")
+
+
+def _is_label_text(value: str) -> bool:
+    """Several plain words that name the credential instead of being one (a passphrase names nothing)."""
+    return " " in value and bool(_LABEL_WORD_RE.search(value)) and bool(_LABEL_CHARS_RE.fullmatch(value))
 
 
 _TYPE_NAME_RE = re.compile(
@@ -180,14 +213,44 @@ class SanitizeRule:
     for_code_diff: bool = True
     high_signal: bool = False
     check_version_prefix: bool = False
-    check_placeholder_group: int | None = None
+    # Group holding the secret value: a number, or names tried in order (the first that matched wins;
+    # a name other than "bare" means the value was quoted).
+    check_placeholder_group: int | tuple[str, ...] | None = None
     skip_code_expr_when_unquoted: bool = False
+    # 1: the value must look secret-ish (letters and digits, or long); 2: it must look high-entropy.
+    min_value_strength: int = 0
 
 
 _PRIVATE_HOST = (
     rf"(?:172\.(?:1[6-9]|2\d|3[01])\.{_OCTET}\.{_OCTET}|10\.{_OCTET}\.{_OCTET}\.{_OCTET}|"
     rf"192\.168\.{_OCTET}\.{_OCTET}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.{_OCTET}\.{_OCTET}|localhost|"
     r"(?:[A-Za-z0-9_-]+\.)+(?:local|internal|corp|lan))"
+)
+
+# Key names whose value is a credential. `*_TOKEN` is limited to well-known prefixes: a bare `token`
+# variable in ordinary code is far more often a parser or CSRF token than a secret.
+_CREDENTIAL_KEY_CORE = (
+    r"(?:API|SECRET|ACCESS|PRIVATE|SIGNING|ENCRYPTION|ACCOUNT)[_-]?KEY|"
+    r"(?:AUTH|ACCESS|REFRESH|API|BOT|SECRET|SESSION|DEPLOY|PRIVATE|GITHUB|GH|GITLAB|SLACK|WEBHOOK|OAUTH|NPM|"
+    r"ADMIN|SERVICE|SIGNING|BEARER|PAT)[_-]?TOKEN|"
+    r"CLIENT[_-]?SECRET|DATABASE[_-]?URL|DB[_-]?PASS|PASSWORD|PASSWD|SECRET"
+)
+_CREDENTIAL_KEY_FULL_RE = re.compile(rf"[A-Z0-9_.-]{{0,64}}?(?:{_CREDENTIAL_KEY_CORE})", re.IGNORECASE)
+
+# A quoted value runs to its closing quote (spaces, commas and brackets included) or to the end of the
+# line; an unquoted value stops at whitespace and delimiters.
+_ASSIGNED_VALUE = (
+    r"(?:\"(?P<dq>(?:[^\"\\\n]|\\.){6,})(?:\"|$)"
+    r"|'(?P<sq>(?:[^'\\\n]|\\.){6,})(?:'|$)"
+    r"|`(?P<bq>[^`\n]{6,})(?:`|$)"
+    r"|(?P<bare>[^\s,\"'`;}{\]\)]{6,}))"
+)
+_ASSIGNED_VALUE_GROUPS = ("dq", "sq", "bq", "bare")
+
+# High-confidence sensitive URL parameters (kept in step with common.redact_diagnostics).
+_SENSITIVE_URL_PARAMS = (
+    "access_token", "api_key", "apikey", "secret", "token", "sig", "signature", "auth", "jwt", "password",
+    "passwd", "client_secret",
 )
 
 DEFAULT_TEXT_RULES: tuple[SanitizeRule, ...] = (
@@ -238,6 +301,24 @@ DEFAULT_TEXT_RULES: tuple[SanitizeRule, ...] = (
         check_placeholder_group=1,
     ),
     SanitizeRule(
+        rule_id="url_token_userinfo",
+        description="URL with an embedded token as user name",
+        # `https://<token>@host/...` carries no colon, so url_credentials cannot see it.
+        pattern=re.compile(r"(?i)[a-z][a-z0-9+.-]{0,30}://([A-Za-z0-9._~%+=!$-]{20,})@[A-Za-z0-9\[]"),
+        high_signal=True,
+        check_placeholder_group=1,
+        min_value_strength=2,
+    ),
+    SanitizeRule(
+        rule_id="url_sensitive_param",
+        description="Credential in URL query or fragment",
+        pattern=re.compile(
+            r"(?i)[?&#;](?:" + "|".join(_SENSITIVE_URL_PARAMS) + r")=([^&#;\s\"'<>]{6,})"
+        ),
+        check_placeholder_group=1,
+        min_value_strength=1,
+    ),
+    SanitizeRule(
         rule_id="private_ssh_url",
         description="Private SSH / SCP Git URL",
         pattern=re.compile(
@@ -252,13 +333,10 @@ DEFAULT_TEXT_RULES: tuple[SanitizeRule, ...] = (
         # Covers SNAKE_CASE, camelCase and hyphenated keys; the prefix is bounded to stay linear.
         pattern=re.compile(
             r"(?i)(?<![0-9A-Za-z])[\"']?"
-            r"(?:[A-Z0-9_-]{0,64}?(?:"
-            r"(?:API|SECRET|ACCESS|PRIVATE|SIGNING|ENCRYPTION|ACCOUNT)[_-]?KEY|"
-            r"(?:AUTH|ACCESS|REFRESH|API|BOT|SECRET|SESSION|DEPLOY|PRIVATE)[_-]?TOKEN|"
-            r"CLIENT[_-]?SECRET|DATABASE[_-]?URL|DB[_-]?PASS|PASSWORD|PASSWD|SECRET))"
-            r"[\"']?\s*(?:=|:)\s*(?P<quote>[\"'`])?([^\s,\"'`;}{\]\)]{6,})"
+            rf"(?:[A-Z0-9_-]{{0,64}}?(?:{_CREDENTIAL_KEY_CORE}))"
+            r"[\"']?\s*(?:=|:)\s*" + _ASSIGNED_VALUE
         ),
-        check_placeholder_group=2,
+        check_placeholder_group=_ASSIGNED_VALUE_GROUPS,
         skip_code_expr_when_unquoted=True,
     ),
     SanitizeRule(
@@ -293,6 +371,7 @@ DEFAULT_TEXT_RULES: tuple[SanitizeRule, ...] = (
 # Rules whose matches are credentials (not merely internal addresses): masked in local console output.
 _CREDENTIAL_RULE_IDS = frozenset({
     "private_key_block", "vendor_token", "bearer_header", "url_credentials", "credential_assignment",
+    "url_token_userinfo", "url_sensitive_param",
 })
 
 
@@ -321,10 +400,10 @@ def load_allowlist(git_common_dir: Path | None) -> set[tuple[str, str, str]]:
     if git_common_dir is None:
         return set()
     path = git_common_dir / "gemini2orca-allowlist.json"
-    if not path.exists():
+    if not config_file_present(path, "allowlist"):
         return set()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        raw = loads_strict_json(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise ConfigError(f"FAIL-CLOSED: Cannot parse allowlist '{path}': {exc}") from exc
     if not isinstance(raw, list):
@@ -390,6 +469,35 @@ def _is_svg_coordinate(line: str, start: int, end: int) -> bool:
     return len(re.findall(r"\d*\.?\d+", line[start:end])) >= 8
 
 
+def _rule_value(rule: SanitizeRule, match: re.Match[str]) -> tuple[str, bool]:
+    """(secret value, whether it was quoted)."""
+    group = rule.check_placeholder_group
+    if isinstance(group, tuple):
+        for name in group:
+            value = match.group(name)
+            if value is not None:
+                return value.strip(), name != "bare"
+        return "", False
+    return (match.group(group) or "").strip(), False
+
+
+def _shannon_entropy(value: str) -> float:
+    counts: dict[str, int] = {}
+    for ch in value:
+        counts[ch] = counts.get(ch, 0) + 1
+    return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values()) if value else 0.0
+
+
+def _value_strength_ok(value: str, level: int) -> bool:
+    has_letter = any(c.isalpha() for c in value)
+    has_digit = any(c.isdigit() for c in value)
+    if level >= 2:
+        return len(value) >= 20 and has_letter and has_digit and _shannon_entropy(value) >= 3.0
+    if level == 1:
+        return (has_letter and has_digit and len(value) >= 8) or len(value) >= 20
+    return True
+
+
 def _is_false_positive(rule: SanitizeRule, match: re.Match[str], line: str, path: str, for_code_diff: bool) -> bool:
     if rule.check_version_prefix:
         if _VERSION_PREFIX_RE.search(line, max(0, match.start() - 32), match.start()):
@@ -398,20 +506,24 @@ def _is_false_positive(rule: SanitizeRule, match: re.Match[str], line: str, path
             return True
     if rule.check_placeholder_group is None:
         return False
-    value = (match.group(rule.check_placeholder_group) or "").strip()
+    value, quoted = _rule_value(rule, match)
     if _PLACEHOLDER_VALUE_RE.match(value):
         return True
-    if not rule.skip_code_expr_when_unquoted or match.groupdict().get("quote"):
+    if rule.min_value_strength and not _value_strength_ok(value, rule.min_value_strength):
+        return True
+    if quoted and rule.skip_code_expr_when_unquoted and _is_label_text(value):
+        return True
+    if not rule.skip_code_expr_when_unquoted or quoted:
         return False
     if _TYPE_NAME_RE.match(value):
         return True
-    if not for_code_diff:
+    # Expressions are exempt only where an unquoted right-hand side is code: in .yaml/.ini/.properties/
+    # .conf an unquoted `pa(ss` or `settings.x` is the literal value itself.
+    if not for_code_diff or not _SOURCE_CODE_PATH_RE.search(path):
         return False
     if "(" in value or _CODE_EXPR_RE.match(value):
         return True
-    return bool(
-        _SOURCE_CODE_PATH_RE.search(path) and _IDENTIFIER_EXPR_RE.match(value) and not _COMMENT_LINE_RE.match(line)
-    )
+    return bool(_IDENTIFIER_EXPR_RE.match(value) and not _COMMENT_LINE_RE.match(line))
 
 
 def _scan_numbered_lines(
@@ -461,8 +573,12 @@ def _scan_numbered_lines(
     return findings
 
 
-def redact_for_display(text: str) -> str:
-    """Mask credentials in text shown on the local console (commit titles, commands, tool errors)."""
+def _fold_text(text: str) -> str:
+    """NFKC without invisible format characters: what the scanners also match against."""
+    return "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
+
+
+def _mask_credentials(text: str) -> str:
     out = redact_diagnostics(text)
     for rule in DEFAULT_TEXT_RULES:
         if rule.rule_id not in _CREDENTIAL_RULE_IDS:
@@ -470,7 +586,41 @@ def redact_for_display(text: str) -> str:
         out = rule.pattern.sub(
             lambda m, r=rule: m.group(0) if _is_false_positive(r, m, m.string, "", True) else "***", out
         )
-    return safe_display(out)
+    return out
+
+
+def redact_credentials(text: str) -> str:
+    """Mask credentials without escaping anything (for JSON strings and other structured output).
+
+    A credential hidden with full-width punctuation or zero-width characters is detected in the folded
+    form; the folded, masked text is returned in that case, so nothing of it survives.
+    """
+    if not text:
+        return ""
+    out = _mask_credentials(text)
+    if not text.isascii():
+        folded = _fold_text(text)
+        if folded != text:
+            folded_out = _mask_credentials(folded)
+            if folded_out != folded:
+                return folded_out
+    return out
+
+
+def redact_for_display(text: str) -> str:
+    """Mask credentials in text shown on the local console (commit titles, commands, tool errors)."""
+    return safe_display(redact_credentials(text))
+
+
+def redact_json_strings(data: Any) -> Any:
+    """Copy of a JSON value with credentials masked in every string (keys included); stays valid JSON."""
+    if isinstance(data, str):
+        return redact_credentials(data)
+    if isinstance(data, list):
+        return [redact_json_strings(v) for v in data]
+    if isinstance(data, dict):
+        return {redact_credentials(str(k)): redact_json_strings(v) for k, v in data.items()}
+    return data
 
 
 def scan_text(
@@ -517,6 +667,86 @@ def assert_sanitized_text(
             f"SANITIZATION ABORT: potential sensitive content detected: {summary}{more}. "
             "Redact sensitive data before sending to Orca or pushing to mirror."
         )
+
+
+_JSON_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\]:,]|[^\s{}\[\]:,"]+')
+_JSON_STRUCTURE_SCAN_LIMIT = 4 * 1024 * 1024
+_PROSE_VALUE_RE = re.compile(r"^[^\W\d_]+(?:[ \t]+[^\W\d_]+)+[.!?:]?$")
+
+
+def _json_credential_values(text: str) -> list[tuple[int, int, str]]:
+    """(key line, value line, value) for every `"<credential key>": "<string>"` pair in valid JSON.
+
+    Finds pairs the line scanner cannot see because key and value sit on different lines. Line numbers
+    count LF only, like the line scanner (a JSON string cannot contain a raw line break).
+    """
+    if len(text) > _JSON_STRUCTURE_SCAN_LIMIT:
+        return []
+    try:
+        json.loads(text)
+    except ValueError:
+        return []
+    line_starts = [0] + [i + 1 for i, ch in enumerate(text) if ch == "\n"]
+
+    def _line_of(offset: int) -> int:
+        lo, hi = 0, len(line_starts)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if line_starts[mid] <= offset:
+                lo = mid
+            else:
+                hi = mid
+        return lo + 1
+
+    tokens = [(m.group(0), m.start()) for m in _JSON_TOKEN_RE.finditer(text)]
+    found: list[tuple[int, int, str]] = []
+    for (key_tok, key_at), (colon, _), (val_tok, val_at) in zip(tokens, tokens[1:], tokens[2:]):
+        if colon != ":" or not key_tok.startswith('"') or not val_tok.startswith('"'):
+            continue
+        try:
+            key, value = json.loads(key_tok), str(json.loads(val_tok)).strip()
+        except ValueError:
+            continue
+        if not _CREDENTIAL_KEY_FULL_RE.fullmatch(_fold_text(str(key))):
+            continue
+        if (
+            len(value) < 6
+            or _PLACEHOLDER_VALUE_RE.match(value)
+            or _TYPE_NAME_RE.match(value)
+            # Help text split from its key is not a secret ("Enter your secret key", "Shown on login").
+            or _is_label_text(value)
+            or _PROSE_VALUE_RE.match(value)
+        ):
+            continue
+        found.append((_line_of(key_at), _line_of(val_at), value))
+    return found
+
+
+def _scan_json_structure(
+    text: str,
+    location: str,
+    lines: list[str],
+    new_line_numbers: set[int],
+    allowlist: set[tuple[str, str, str]],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for key_line, value_line, value in _json_credential_values(text):
+        if key_line not in new_line_numbers and value_line not in new_line_numbers:
+            continue
+        fp = fingerprint_line(lines[value_line - 1])
+        if ("credential_assignment", location, fp) in allowlist:
+            continue
+        findings.append(
+            Finding(
+                rule_id="credential_assignment",
+                description="Credential assignment (env/JSON/YAML)",
+                location=location,
+                line_no=value_line,
+                masked_preview=mask_secret(value),
+                line_fingerprint=fp,
+            )
+        )
+    return findings
 
 
 def _looks_like_text(text: str) -> bool:
@@ -621,17 +851,24 @@ def scan_blob_change(
         old_lines.update(text.split("\n"))
 
     findings: dict[tuple[str, int], Finding] = {}
+    high_signal_only = bool(HIGH_SIGNAL_ONLY_PATH_RE.search(norm))
+    structured = norm.lower().endswith(".json") and not high_signal_only
     for text in readings:
-        added = [(i, line) for i, line in enumerate(text.split("\n"), start=1) if line not in old_lines]
+        lines = text.split("\n")
+        added = [(i, line) for i, line in enumerate(lines, start=1) if line not in old_lines]
         for finding in _scan_numbered_lines(
             added,
             norm,
             extra_patterns=extra_patterns,
             for_code_diff=True,
-            high_signal_only=bool(HIGH_SIGNAL_ONLY_PATH_RE.search(norm)),
+            high_signal_only=high_signal_only,
             allowlist=allowlist,
         ):
             findings.setdefault((finding.rule_id, finding.line_no), finding)
+        if structured:
+            new_numbers = {i for i, _ in added}
+            for finding in _scan_json_structure(text, norm, lines, new_numbers, allowlist or set()):
+                findings.setdefault((finding.rule_id, finding.line_no), finding)
     return list(findings.values())
 
 
@@ -712,29 +949,95 @@ def scan_unified_diff_added_lines(
 _GITLEAKS_LEAK_EXIT = 42
 
 
-def gitleaks_status() -> dict[str, str]:
-    """Return {'exe', 'version'}; both empty when gitleaks is not installed."""
+# Used when the global config names no `gitleaks_config`: gitleaks' own rule set, nothing from the tree.
+_CONTROLLED_GITLEAKS_CONFIG = """title = "gemini2orca controlled default"
+
+[extend]
+useDefault = true
+"""
+
+
+def _gitleaks_env() -> dict[str, str]:
+    """Environment without GITLEAKS_* overrides (GITLEAKS_CONFIG would replace the controlled policy)."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GITLEAKS_")}
+    env.setdefault("LC_ALL", "C.UTF-8")
+    return env
+
+
+def gitleaks_status(*, cwd: str | None = None) -> dict[str, str]:
+    """Return {'exe', 'version'}; both empty when gitleaks is not installed, version empty when it cannot run."""
     exe = shutil.which("gitleaks")
     if not exe:
         return {"exe": "", "version": ""}
-    res = run_cmd([exe, "version"], check=False, timeout=30)
+    with tempfile.TemporaryDirectory(prefix="g2o_gitleaks_") as scratch:
+        res = run_cmd([exe, "version"], check=False, timeout=30, cwd=cwd or scratch, env=_gitleaks_env())
     return {"exe": exe, "version": res.stdout.strip() if res.returncode == 0 else ""}
 
 
-def run_required_gitleaks(directory: Path) -> None:
-    """Scan `directory` with gitleaks. Called only when enabled, so every failure mode aborts."""
-    status = gitleaks_status()
-    if not status["exe"]:
+def _configured_gitleaks_config() -> Path | None:
+    """`gitleaks_config` from the global config (the only place it may be set), or None."""
+    path, _source, data = load_global_config()
+    raw = (data or {}).get("gitleaks_config")
+    if raw is None or not str(raw).strip():
+        return None
+    configured = Path(os.path.expanduser(str(raw).strip()))
+    if not configured.is_absolute():
+        configured = path.parent / configured
+    if not config_file_present(configured, "gitleaks_config"):
+        raise ConfigError(f"FAIL-CLOSED: gitleaks_config '{configured}' (set in {path}) does not exist.")
+    return configured
+
+
+def run_required_gitleaks(directory: Path, *, gitleaks_config: Path | str | None = None) -> None:
+    """Scan `directory` with gitleaks. Called only when enabled, so every failure mode aborts.
+
+    The scan runs under a controlled policy that nothing in the scanned tree can change: an empty private
+    working directory, no GITLEAKS_* variables, an explicit `--config` (the global `gitleaks_config` or a
+    built-in default, never the tree's `.gitleaks.toml`) and an explicit empty `--gitleaks-ignore-path`.
+    A `.gitleaksignore` at the root of the tree is refused, because gitleaks honours it in addition.
+    """
+    target_dir = Path(os.path.abspath(directory))
+    if os.path.lexists(target_dir / ".gitleaksignore"):
         raise SecurityError(
-            "SANITIZATION ABORT (gitleaks): 'enable_gitleaks' is true but gitleaks is not installed or not on PATH. "
-            "Install gitleaks, or set 'enable_gitleaks' to false to accept built-in scanning only."
+            "SANITIZATION ABORT (gitleaks): the candidate tree contains a root '.gitleaksignore', which gitleaks "
+            "would honour and use to silence findings. Remove it from the published tree (or block it with "
+            "'extra_blocked_paths') before pushing."
         )
-    m = re.search(r"(\d+)\.(\d+)", status["version"])
-    has_dir_command = bool(m) and (int(m.group(1)), int(m.group(2))) >= (8, 19)
-    target = ["dir", str(directory)] if has_dir_command else ["detect", "--no-git", "--source", str(directory)]
-    res = run_cmd(
-        [status["exe"], *target, "--redact", "--no-banner", "--exit-code", str(_GITLEAKS_LEAK_EXIT)], check=False
-    )
+    config_path = Path(gitleaks_config) if gitleaks_config else _configured_gitleaks_config()
+    with tempfile.TemporaryDirectory(prefix="g2o_gitleaks_") as scratch:
+        status = gitleaks_status(cwd=scratch)
+        if not status["exe"]:
+            raise SecurityError(
+                "SANITIZATION ABORT (gitleaks): 'enable_gitleaks' is true but gitleaks is not installed or not on PATH. "
+                "Install gitleaks, or set 'enable_gitleaks' to false to accept built-in scanning only."
+            )
+        if config_path is None:
+            config_path = Path(scratch) / "gitleaks.toml"
+            config_path.write_text(_CONTROLLED_GITLEAKS_CONFIG, encoding="utf-8", newline="\n")
+        ignore_path = Path(scratch) / "empty.gitleaksignore"
+        ignore_path.write_text("", encoding="utf-8")
+        m = re.search(r"(\d+)\.(\d+)", status["version"])
+        has_dir_command = bool(m) and (int(m.group(1)), int(m.group(2))) >= (8, 19)
+        target = (
+            ["dir", str(target_dir)] if has_dir_command else ["detect", "--no-git", "--source", str(target_dir)]
+        )
+        res = run_cmd(
+            [
+                status["exe"],
+                *target,
+                "--config",
+                str(config_path),
+                "--gitleaks-ignore-path",
+                str(ignore_path),
+                "--redact",
+                "--no-banner",
+                "--exit-code",
+                str(_GITLEAKS_LEAK_EXIT),
+            ],
+            check=False,
+            cwd=scratch,
+            env=_gitleaks_env(),
+        )
     if res.returncode == _GITLEAKS_LEAK_EXIT:
         raise SecurityError(
             "SANITIZATION ABORT (gitleaks): gitleaks detected potential secret(s) in the candidate mirror tree. "

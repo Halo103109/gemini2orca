@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import fixtures  # noqa: F401  (hermetic HOME/Git environment and scripts/ on sys.path)
+from fixtures import call_main
 
 import orca_handoff  # noqa: E402
 from common import RunResult  # noqa: E402
@@ -81,6 +82,10 @@ class TestOrcaHandoffCommands(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.repo = Path(self._tmp.name) / "myproj"
+        # The base-branch check runs `git ls-remote` against GitHub; tests never touch the network.
+        patcher = mock.patch.object(orca_handoff, "ls_remote_branch", return_value="a" * 40)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         _init_git_repo(
             self.repo,
             {
@@ -110,7 +115,7 @@ class TestOrcaHandoffCommands(unittest.TestCase):
             mock.patch.object(orca_handoff, "resolve_gh_exe", return_value="gh"),
             mock.patch.object(orca_handoff, "run_cmd", side_effect=fake_run_cmd),
         ):
-            rc = orca_handoff.main([
+            rc, _out, _err = call_main(orca_handoff, [
                 "dispatch",
                 "--repo-path",
                 str(self.repo),
@@ -140,7 +145,7 @@ class TestOrcaHandoffCommands(unittest.TestCase):
             mock.patch.object(orca_handoff, "resolve_gh_exe", return_value="gh"),
             mock.patch.object(orca_handoff, "run_cmd", side_effect=fake_run_cmd),
         ):
-            rc = orca_handoff.main([
+            rc, _out, _err = call_main(orca_handoff, [
                 "reply",
                 "--repo-path",
                 str(self.repo),
@@ -171,7 +176,7 @@ class TestOrcaHandoffCommands(unittest.TestCase):
             mock.patch.object(orca_handoff, "run_cmd", side_effect=fake_run_cmd),
         ):
             # Missing verified_sha -> MUST fail
-            rc_no_sha = orca_handoff.main([
+            rc_no_sha, _out, _err = call_main(orca_handoff, [
                 "approve",
                 "--repo-path",
                 str(self.repo),
@@ -185,7 +190,7 @@ class TestOrcaHandoffCommands(unittest.TestCase):
             self.assertEqual(rc_no_sha, 1)
 
             # Missing evidence -> MUST fail
-            rc_no_msg = orca_handoff.main([
+            rc_no_msg, _out, _err = call_main(orca_handoff, [
                 "approve",
                 "--repo-path",
                 str(self.repo),
@@ -204,10 +209,11 @@ class TestOrcaHandoffCommands(unittest.TestCase):
                     "branch": "feat/x",
                     "feature_sha": "1111111222222233333334444444555555566666",
                     "base_sha": "aaaaaaa0000000bbbbbbb1111111ccccccc22222",
+                    "state": "active",
                 }),
                 encoding="utf-8",
             )
-            rc_ok = orca_handoff.main([
+            rc_ok, _out, err_ok = call_main(orca_handoff, [
                 "approve",
                 "--repo-path",
                 str(self.repo),
@@ -221,7 +227,7 @@ class TestOrcaHandoffCommands(unittest.TestCase):
                 "--message",
                 "Unit tests + live API smoke passed",
             ])
-            self.assertEqual(rc_ok, 0)
+            self.assertEqual(rc_ok, 0, err_ok)
             send_cmd = [c for c in captured if c[1:3] == ["agent", "send"]][0]
             text_arg = [a for a in send_cmd if a.startswith("--text=")][0]
             self.assertIn("1111111222222233333334444444555555566666", text_arg)
@@ -240,14 +246,13 @@ class TestOrcaHandoffCommands(unittest.TestCase):
         with (
             mock.patch.object(orca_handoff, "resolve_orca_exe", return_value=None),
             mock.patch.object(orca_handoff, "resolve_gh_exe", return_value=None),
-            mock.patch("sys.stdout", new_callable=lambda: __import__("io").StringIO()) as buf,
         ):
-            rc = orca_handoff.main(["doctor", "--repo-path", str(upstream_repo), "--json"])
-            self.assertEqual(rc, 0)
-            data = json.loads(buf.getvalue())
+            rc, out, err = call_main(orca_handoff, ["doctor", "--repo-path", str(upstream_repo), "--json"])
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
             self.assertEqual(data["repo_mode"], "ambiguous")
             self.assertEqual(data["mirror_remote"], "")
-            self.assertNotIn("secret_pw", buf.getvalue())
+            self.assertNotIn("secret_pw", out + err)
 
 
 if __name__ == "__main__":
