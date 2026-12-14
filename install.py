@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse, hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 
-VERSION, MANIFEST = "2.0.0", ".g2o-install.json"
+VERSION, MANIFEST = "2.1.0", ".g2o-install.json"
 LEGACY = ("handoff-orca", "verify-live", "sync-mirror")
 SRC = Path(__file__).resolve().parent / "skills" / "orca-loop"
 HOSTS = {
@@ -110,6 +110,10 @@ def main(argv: list[str] | None = None) -> int:
     for parent in dict.fromkeys(d.parent for _, d in targets if d.parent.is_dir()):
         found = [n for n in LEGACY if (parent / n).exists() or _is_link(parent / n)]
         if found: print(f"[hint] Obsolete v1 skills in {parent}: {', '.join(found)} (remove manually)")
+    if ok and not args.check and not args.uninstall and not shutil.which("gitleaks"):
+        cmd = ("winget install --id Gitleaks.Gitleaks -e" if sys.platform == "win32" else
+               "brew install gitleaks" if sys.platform == "darwin" else "gitleaks v8 Releases")
+        print(f"[hint] gitleaks not on PATH (needed for default secret scanning): {cmd}; or set gitleaks_bin / secret_scan in config.")
     return 0 if ok else 1
 
 

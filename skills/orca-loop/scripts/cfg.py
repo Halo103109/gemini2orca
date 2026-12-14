@@ -18,8 +18,9 @@ MIRROR_FILE = "g2o-mirror.json"  # in <git-common-dir>
 MODES = ("single_github", "dual_remote")
 STRING_KEYS = frozenset({
     "remote", "base_branch", "local_branch", "mode", "orca_env", "orca_repo", "agent", "model", "effort",
-    "remote_test_cmd", "dispatch_extra_instructions", "gitleaks_config",
+    "remote_test_cmd", "dispatch_extra_instructions", "gitleaks_config", "gitleaks_bin",
 })
+BOOL_KEYS = frozenset({"secret_scan", "warn_scan_disabled"})
 LIST_KEYS = frozenset({"extra_redact_patterns", "extra_blocked_paths"})
 VERIFY_KEYS = frozenset({"offline_cmd", "live_health_cmd", "backend_url", "frontend_url"})
 LEGACY_SECURITY_KEYS = frozenset({"enable_gitleaks", "allow_redact_paths", "replace_allow_redact_paths"})
@@ -60,6 +61,9 @@ class Config:
     extra_redact_patterns: list[re.Pattern] = field(default_factory=list)
     extra_blocked_paths: list[re.Pattern] = field(default_factory=list)
     gitleaks_config: Path | None = None
+    gitleaks_bin: Path | None = None
+    secret_scan: bool = True
+    warn_scan_disabled: bool = True
     verify: dict[str, str] = field(default_factory=dict)  # local verification hints, project over global
     legacy_keys: list[str] = field(default_factory=list)
 
@@ -102,6 +106,11 @@ def _merge(conf: Config, label: str, path: Path, data: dict) -> None:
             conf.legacy_keys.append(f"{label}: {key}")
         elif key == "verify":
             _merge_verify(conf, where, value)
+        elif key in BOOL_KEYS:
+            if not isinstance(value, bool):
+                raise ConfigError(f"FAIL-CLOSED: {where} must be a JSON boolean (true or false).")
+            setattr(conf, key, value)
+            conf.sources[key] = label
         elif key in LIST_KEYS:
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                 raise ConfigError(f"FAIL-CLOSED: {where} must be a list of strings.")
@@ -114,13 +123,15 @@ def _merge(conf: Config, label: str, path: Path, data: dict) -> None:
             raise ConfigError(f"FAIL-CLOSED: unknown setting {where}.")
         elif not isinstance(value, str) or not value.strip():
             raise ConfigError(f"FAIL-CLOSED: {where} must be a non-empty string.")
-        elif key == "gitleaks_config":
+        elif key in ("gitleaks_config", "gitleaks_bin"):
             if label != "global config":
-                raise ConfigError(f"FAIL-CLOSED: 'gitleaks_config' may only be set in the global config ({conf.global_path}).")
-            policy = Path(os.path.expanduser(value.strip()))
-            conf.gitleaks_config = policy if policy.is_absolute() else path.parent / policy
-            if not conf.gitleaks_config.is_file():
-                raise ConfigError(f"FAIL-CLOSED: gitleaks_config '{conf.gitleaks_config}' does not exist.")
+                raise ConfigError(f"FAIL-CLOSED: '{key}' may only be set in the global config ({conf.global_path}).")
+            target = Path(os.path.expanduser(value.strip()))
+            resolved = target if target.is_absolute() else path.parent / target
+            if not resolved.is_file():
+                raise ConfigError(f"FAIL-CLOSED: {key} '{resolved}' does not exist.")
+            setattr(conf, key, resolved)
+            conf.sources[key] = label
         else:
             conf.values[key] = value.strip()
             conf.sources[key] = label

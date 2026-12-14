@@ -1,6 +1,6 @@
 {
   "name": "gemini2orca",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Pair a remote Orca coding agent with local real-environment verification (远程 Orca 编码 + 本地真机验收): sanitized feature-branch dispatch via gitleaks v8, bounded waits, transactional preview with diff review, SHA-bound local land, safe base-branch pull, and optional dual-remote sanitized mirror sync. Pure Python 3.10+ standard library, Windows / macOS / Linux.",
   "author": {
     "name": "Halo103109",

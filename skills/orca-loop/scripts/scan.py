@@ -119,9 +119,10 @@ def _env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.upper().startswith("GITLEAKS_")}
 
 
-def find_gitleaks() -> tuple[str, str]:
+def find_gitleaks(conf=None) -> tuple[str, str]:
     """(path, version); the version is '' when gitleaks is missing or does not run."""
-    exe = shutil.which("gitleaks") or ""
+    configured = getattr(conf, "gitleaks_bin", None) if conf is not None else None
+    exe = str(configured) if configured else (shutil.which("gitleaks") or "")
     if not exe:
         return "", ""
     with tempfile.TemporaryDirectory(prefix="g2o_gl_") as tmp:
@@ -134,13 +135,25 @@ def version_ok(version: str) -> bool:
     return bool(match) and (int(match.group(1)), int(match.group(2))) >= MIN_GITLEAKS
 
 
-def require_gitleaks() -> str:
-    exe, version = find_gitleaks()
+def require_gitleaks(conf=None) -> str:
+    exe, version = find_gitleaks(conf)
     if not exe:
-        raise SecurityError(f"FAIL-CLOSED: gitleaks is not installed, so nothing is sent unscanned. Install it: {install_hint()}")
+        raise SecurityError(
+            f"FAIL-CLOSED: gitleaks is not installed, so nothing is sent unscanned. Install it: {install_hint()} "
+            '(or set global "gitleaks_bin" for an offline binary, or "secret_scan": false for non-sensitive repos).'
+        )
     if not version_ok(version):
         raise SecurityError(f"FAIL-CLOSED: gitleaks at {exe} reports version '{version or 'unknown'}'; 8.19+ is required.")
     return exe
+
+
+def _warn_disabled(conf, label: str) -> None:
+    if not getattr(conf, "warn_scan_disabled", True):
+        return
+    src = getattr(conf, "sources", {}).get("secret_scan", "config")
+    msg = (f"[WARN] secret_scan is disabled ({src}); outbound {label} was not scanned. "
+           'Set "warn_scan_disabled": false in config to silence this reminder.')
+    print(f"\033[33m{msg}\033[0m" if sys.stderr.isatty() else msg, file=sys.stderr)
 
 
 def _run_gitleaks(argv: list[str], data: bytes | None, cwd: str) -> subprocess.CompletedProcess:
@@ -149,7 +162,7 @@ def _run_gitleaks(argv: list[str], data: bytes | None, cwd: str) -> subprocess.C
 
 def _gitleaks(target: list[str], data: bytes | None, conf, label: str, root: str = "") -> None:
     """Run gitleaks' default rules, then the global `gitleaks_config` as an additional check (never instead)."""
-    exe = require_gitleaks()
+    exe = require_gitleaks(conf)
     with tempfile.TemporaryDirectory(prefix="g2o_gl_") as tmp:
         default = Path(tmp, "default.toml")
         default.write_text(_DEFAULT_POLICY, encoding="utf-8")
@@ -188,6 +201,9 @@ def _describe(report: Path, root: str) -> str:
 
 def check_text(text: str, label: str, conf) -> None:
     """Fail closed unless outbound `text` passes the network checks and gitleaks (via stdin)."""
+    if not getattr(conf, "secret_scan", True):
+        _warn_disabled(conf, label)
+        return
     hits = network_findings(text, conf.extra_redact_patterns)
     if hits:
         raise SecurityError(f"SECURITY ABORT ({label}): {', '.join(hits[:20])}. Remove or generalise these; nothing was sent.")
@@ -196,6 +212,9 @@ def check_text(text: str, label: str, conf) -> None:
 
 def check_tree(directory: Path, conf, label: str) -> None:
     """Fail closed unless the materialized tree passes the network checks (UTF-8 files) and `gitleaks dir`."""
+    if not getattr(conf, "secret_scan", True):
+        _warn_disabled(conf, label)
+        return
     for name in (".gitleaks.toml", ".gitleaksignore"):
         if os.path.lexists(directory / name):
             raise SecurityError(f"SECURITY ABORT ({label}): the candidate tree contains {name}, which could silence gitleaks.")

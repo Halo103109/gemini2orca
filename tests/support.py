@@ -55,8 +55,10 @@ class FakeGitleaks:
     def __init__(self) -> None:
         self.version, self.calls, self.scanned = "8.30.1", [], []
 
-    def find(self) -> tuple[str, str]:
-        return ("/fake/gitleaks", self.version) if self.version else ("", "")
+    def find(self, conf=None) -> tuple[str, str]:
+        configured = getattr(conf, "gitleaks_bin", None) if conf is not None else None
+        exe = str(configured) if configured else "/fake/gitleaks"
+        return (exe, self.version) if self.version else ("", "")
 
     def run(self, argv: list[str], data: bytes | None, cwd: str) -> subprocess.CompletedProcess:
         self.calls.append(argv)

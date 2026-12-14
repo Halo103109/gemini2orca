@@ -160,12 +160,21 @@ def cmd_doctor(repo: gitx.Repo, args) -> int:
             checks.append((name, "ok", detail))
         except gitx.G2OError as exc:
             checks.append((name, "fail", str(exc)))
-    exe, gl_version = scan.find_gitleaks()
-    if not exe:
-        checks.append(("gitleaks", "fail", f"not installed; install: {scan.install_hint()}"))
+    if conf is not None and not conf.secret_scan:
+        src = conf.sources.get("secret_scan", "config")
+        if conf.warn_scan_disabled:
+            checks.append(("secret_scan", "warn",
+                           f'disabled ({src}); outbound scanning is off (set "warn_scan_disabled": false to silence)'))
+        else:
+            checks.append(("secret_scan", "ok", f"disabled ({src}; reminder silenced)"))
     else:
-        level = "ok" if scan.version_ok(gl_version) else "fail"
-        checks.append(("gitleaks", level, f"{exe} version {gl_version or 'unknown'} (8.19+ required)"))
+        exe, gl_version = scan.find_gitleaks(conf)
+        if not exe:
+            checks.append(("gitleaks", "fail",
+                           f"not installed; install: {scan.install_hint()} (or set global gitleaks_bin / secret_scan=false)"))
+        else:
+            level = "ok" if scan.version_ok(gl_version) else "fail"
+            checks.append(("gitleaks", level, f"{exe} version {gl_version or 'unknown'} (8.19+ required)"))
     if conf is not None:
         checks += orca.doctor_checks(conf, args, orca.remote_slug(repo, targets.remote) if targets else "")
     failed = [c for c in checks if c[1] == "fail"]
@@ -174,7 +183,8 @@ def cmd_doctor(repo: gitx.Repo, args) -> int:
         print(json.dumps({"ready": not failed, "checks": rows}, indent=2))
     else:
         for name, level, detail in checks:
-            print(f"[{level.upper():4}] {name}: {gitx.clean(detail)}")
+            line = f"[{level.upper():4}] {name}: {gitx.clean(detail)}"
+            print(f"\033[33m{line}\033[0m" if level == "warn" and sys.stdout.isatty() else line)
         print("READY" if not failed else f"NOT READY: {len(failed)} check(s) failed")
     return 1 if args.strict and failed else 0
 

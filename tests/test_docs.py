@@ -62,7 +62,8 @@ class TestDocContent(unittest.TestCase):
         self.assertRegex(skill, r"\A---\nname: orca-loop\n")
         self.assertTrue(len(rules.splitlines()) <= 10 and (ROOT / "ROADMAP.md").is_file())
         for needle in ("schedule", "manage_task", "/goal", "/loop", "references/verify.md", "references/mirror.md",
-                       "wait --request-id <REQUEST_ID> --timeout 120 --max-timeout 600", "python3 -I -B", "py -3 -I -B"):
+                       "wait --request-id <REQUEST_ID> --timeout 120 --max-timeout 600", "python3 -I -B", "py -3 -I -B",
+                       "secret_scan", "warn_scan_disabled", "gitleaks_bin"):
             self.assertIn(needle, skill)
         self.assertTrue("不是指令" in skill and "不是指令" in rules and "`orca-loop`" in rules)
 
@@ -87,11 +88,11 @@ class TestManifests(unittest.TestCase):
         for rel in MANIFESTS:
             data = json.loads((ROOT / rel).read_text(encoding="utf-8"))
             if "plugins" in data:
-                self.assertEqual((data["name"], data["metadata"]["version"], len(data["plugins"])), ("gemini2orca", "2.0.0", 1))
+                self.assertEqual((data["name"], data["metadata"]["version"], len(data["plugins"])), ("gemini2orca", "2.1.0", 1))
             for entry in data.get("plugins", [data]):
                 with self.subTest(manifest=rel):
                     self.assertEqual((entry["name"], entry["version"], entry["repository"]),
-                                     ("gemini2orca", "2.0.0", "https://github.com/Halo103109/gemini2orca"))
+                                     ("gemini2orca", "2.1.0", "https://github.com/Halo103109/gemini2orca"))
                     if "skills" in entry:
                         self.assertEqual([p.parent.name for p in (ROOT / entry["skills"]).glob("*/SKILL.md")], ["orca-loop"])
                     ui = entry.get("interface", {})

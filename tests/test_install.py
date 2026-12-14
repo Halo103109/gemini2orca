@@ -49,7 +49,7 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(install._is_link(dst))
         self.assertTrue((dst / "SKILL.md").is_file() and (dst / "references/verify.md").is_file())
         meta = json.loads((dst / install.MANIFEST).read_text(encoding="utf-8"))
-        self.assertEqual((meta["managed_by"], meta["version"]), ("gemini2orca", "2.0.0"))
+        self.assertEqual((meta["managed_by"], meta["version"]), ("gemini2orca", install.VERSION))
         self.assertIn("SKILL.md", meta["files"])
         self.assertIn("references/mirror.md", meta["files"])
         rc_chk, out_chk, _ = self._run("--host", "claude", "--check")
@@ -114,6 +114,15 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for rel in install.HOSTS.values():
             self.assertTrue((self.home / rel / "SKILL.md").is_file())
+
+    def test_post_install_gitleaks_hint_only_when_missing(self) -> None:
+        with mock.patch("shutil.which", return_value=None):
+            rc, out, _ = self._run("--host", "codex")
+            self.assertEqual(rc, 0)
+            self.assertIn("gitleaks not on PATH", out)
+            self.assertNotIn("gitleaks not on PATH", self._run("--host", "codex", "--check")[1])
+        with mock.patch("shutil.which", return_value="/usr/bin/gitleaks"):
+            self.assertNotIn("gitleaks not on PATH", self._run("--host", "codex")[1])
 
 
 if __name__ == "__main__":

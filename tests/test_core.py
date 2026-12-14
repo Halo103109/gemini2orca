@@ -85,6 +85,9 @@ class ConfigTest(RepoCase):
     def test_invalid_settings_fail_closed(self) -> None:
         for values, message in (
             ({"gitleaks_config": "x.toml"}, "only be set in the global config"),
+            ({"gitleaks_bin": "gitleaks"}, "only be set in the global config"),
+            ({"secret_scan": "false"}, "JSON boolean"),
+            ({"warn_scan_disabled": 0}, "JSON boolean"),
             ({"extra_redact_patterns": ["("]}, "invalid regex"),
             ({"remote": 3}, "non-empty string"),
             ({"remote_tset_cmd": "x"}, "unknown setting"),
@@ -170,6 +173,17 @@ class DoctorTest(RepoCase):
         with mock.patch("sys.flags", mock.Mock(isolated=0)):
             self.assertEqual(self.g2o("doctor")[0], 0)
             self.fails("not started with -I", "doctor", "--strict")
+
+    def test_doctor_secret_scan_disabled_and_warning_silence(self) -> None:
+        self.gitleaks.version = ""
+        self.project_config(secret_scan=False)
+        with mock.patch("sys.flags", mock.Mock(isolated=1)):
+            out = self.ok("doctor", "--strict")
+            self.assertIn("[WARN] secret_scan: disabled (project config)", out)
+            self.project_config(secret_scan=False, warn_scan_disabled=False)
+            silenced = self.ok("doctor", "--strict")
+            self.assertIn("[OK  ] secret_scan: disabled (project config; reminder silenced)", silenced)
+            self.assertNotIn("[WARN] secret_scan", silenced)
 
 
 class CliIsolationTest(RepoCase):

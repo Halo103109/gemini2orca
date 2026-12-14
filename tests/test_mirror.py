@@ -126,6 +126,21 @@ class PullTest(MirrorCase):
         self.assertIn("Local changes not on the mirror: 1", output)
         self.assertIn("M src/lib.py", output)
 
+    def test_mirror_push_secret_scan_disabled_still_filters_blocked_paths(self) -> None:
+        self.gitleaks.version = ""
+        self.commit({"src/lib.py": f"X = '{CANARY}'\n", "secrets/token.txt": "nope\n"})
+        self.project_config(mode="dual_remote", remote="github", base_branch="main", secret_scan=False)
+        out = self.ok("mirror", "push", "--execute")
+        self.assertIn("[WARN] secret_scan is disabled", out)
+        self.assertIn("scan skipped (secret_scan=false)", out)
+        pushed = git(self.github, "ls-tree", "-r", "--name-only", "main").splitlines()
+        self.assertNotIn("secrets/token.txt", pushed)
+        self.assertIn("src/lib.py", pushed)
+        self.commit({"src/lib.py": f"X = '{CANARY}_2'\n"})
+        self.project_config(mode="dual_remote", remote="github", base_branch="main", secret_scan=False, warn_scan_disabled=False)
+        silent = self.ok("mirror", "push", "--execute")
+        self.assertNotIn("[WARN] secret_scan is disabled", silent)
+
 
 class DualRemoteFlowTest(MirrorCase):
     def test_review_preview_land_against_the_mirror(self) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import re
 import subprocess
@@ -152,3 +154,26 @@ class GitleaksRunnerTest(RepoCase):
         write(tree / ".gitleaksignore", "*\n")
         with self.assertRaisesRegex(SecurityError, "could silence gitleaks"):
             scan.check_tree(tree, config(), "mirror push")
+
+    def test_global_gitleaks_bin_and_secret_scan_switches(self) -> None:
+        offline = write(self.tmp / "bin" / "gitleaks", "#!/bin/sh\n")
+        write(self.tmp / "home" / ".config" / "gemini2orca" / "config.local.json",
+              f'{{"gitleaks_bin": "{offline.as_posix()}"}}')
+        loaded = cfg.load(gitx.open_repo(str(self.repo)))
+        self.assertEqual(loaded.gitleaks_bin.resolve(), offline.resolve())
+        scan.check_text("clean", "dispatch", loaded)
+        self.assertEqual(self.gitleaks.calls[-1][0], str(loaded.gitleaks_bin))
+        # Disabling secret_scan skips gitleaks & network checks and warns unless warn_scan_disabled=False
+        self.gitleaks.version = ""
+        err = io.StringIO()
+        off = config(secret_scan=False, warn_scan_disabled=True, sources={"secret_scan": "project config"})
+        with contextlib.redirect_stderr(err):
+            scan.check_text(f"10.1.2.3 {CANARY}", "dispatch", off)
+        self.assertIn("[WARN] secret_scan is disabled (project config)", err.getvalue())
+        self.assertIn("warn_scan_disabled", err.getvalue())
+        quiet = io.StringIO()
+        silent = config(secret_scan=False, warn_scan_disabled=False, sources={"secret_scan": "project config"})
+        with contextlib.redirect_stderr(quiet):
+            scan.check_text(f"10.1.2.3 {CANARY}", "dispatch", silent)
+            scan.check_tree(self.tmp, silent, "mirror push")
+        self.assertEqual(quiet.getvalue(), "")

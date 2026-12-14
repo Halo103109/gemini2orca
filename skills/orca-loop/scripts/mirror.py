@@ -137,8 +137,9 @@ def push(repo: gitx.Repo, conf, targets, args) -> int:
         if args.message.strip():
             scan.check_text(message, "mirror commit message", conf)
         changes = gitx.diff_entries(repo, gitx.tree_of(repo, anchor), tree) if anchor else None
+        scan_note = "scan passed" if getattr(conf, "secret_scan", True) else "scan skipped (secret_scan=false)"
         print(f"{'Initial parentless commit' if not anchor else 'Commit on top of ' + anchor}: "
-              f"{len(entries) if changes is None else len(changes)} path(s), scan passed.")
+              f"{len(entries) if changes is None else len(changes)} path(s), {scan_note}.")
         for entry in changes or []:
             print(f"  {entry[0]} {gitx.clean(entry[3])}")
         if not args.execute:

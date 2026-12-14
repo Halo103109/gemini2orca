@@ -58,7 +58,7 @@ sequenceDiagram
 ```
 
 - **审用一致**：`review` → `preview` → `land` 全程绑定完整 SHA（基线 `B`、特性 `F`），远端任何一方变化都会中止并要求重审；
-- **外发 fail-closed**：派单、打回、落地通知与镜像推送都经 `gitleaks` v8 和私网地址 / 敏感路径检查，没有关闭开关；
+- **外发默认 fail-closed（可按需配置）**：默认开启敏感信息过滤（`secret_scan: true`），经 `gitleaks` v8 与私网地址 / 敏感路径检查；支持离线 `gitleaks_bin` 路径，非涉密项目可显式设 `secret_scan: false`（并可通过 `warn_scan_disabled: false` 关闭黄色提醒）；
 - **不覆盖你的工作**：预览直接复用主工作区的 `.env`、依赖与热重载服务；`discard` 只还原本次预览改过的文件，发现你改过时默认拒绝覆盖。
 
 ---
@@ -70,7 +70,7 @@ sequenceDiagram
 - **Python 3.10+**（宿主机自带即可，只用标准库，零第三方 Python 包；Windows 推荐 `py` 启动器）
 - **Git 2.31+**
 - **Orca Desktop**：已安装、登录并配对好远程环境
-- **`gitleaks` v8**（8.19+）：外发动作（`dispatch`、`reply`、`land --notify-session`、`mirror push`）必需；本地只读诊断、审查、预览与 `discard` 不需要。安装：macOS `brew install gitleaks`，Windows `winget install --id Gitleaks.Gitleaks -e`，Linux 从 [gitleaks Releases](https://github.com/gitleaks/gitleaks/releases) 下载并校验后放进 `PATH`
+- **`gitleaks` v8**（8.19+）：默认外发扫描必需；本地只读诊断、审查、预览与 `discard` 不需要。安装：macOS `brew install gitleaks`，Windows `winget install --id Gitleaks.Gitleaks -e`，Linux 从 [gitleaks Releases](https://github.com/gitleaks/gitleaks/releases) 下载校验。离线环境可在全局配置里用 `gitleaks_bin` 指定本地文件路径；确认无涉密信息的项目也可显式设 `"secret_scan": false`
 - **GitHub CLI（可选）**：受保护分支需要走 PR 时使用 `gh`
 
 ### 方式一：让 AI 帮你安装（推荐）
@@ -78,7 +78,7 @@ sequenceDiagram
 在你的 AI 编程助手里打开任意项目，直接发送下面这段话：
 
 ```text
-请按 https://github.com/Halo103109/gemini2orca 的 README 把 gemini2orca 克隆到本机，并在仓库根目录用 python3 -I -B install.py --host auto（Windows 用 py -3 -I -B）安装到当前宿主。装好后用 orca-loop 技能运行 doctor，检查当前项目的远程 Orca 环境与 gitleaks 是否就绪。
+请按 https://github.com/Halo103109/gemini2orca 的 README 把 gemini2orca 克隆到本机，并在仓库根目录用 python3 -I -B install.py --host auto（Windows 用 py -3 -I -B）安装到当前宿主。装好后用 orca-loop 技能运行 doctor；如果提示缺少 gitleaks，先给我选项决定是用包管理器安装、指定本地离线路径，还是关闭该项目的敏感信息过滤。
 ```
 
 ### 方式二：手动安装
@@ -128,6 +128,8 @@ python3 -I -B "<本技能目录>/scripts/g2o.py" doctor   # Windows: py -3 -I -B
   "remote_test_cmd": "pytest tests/unit",
   "extra_redact_patterns": ["internal\\.example\\.corp"],
   "extra_blocked_paths": ["(^|/)data/private/"],
+  "secret_scan": true,
+  "warn_scan_disabled": true,
   "verify": {
     "offline_cmd": "pytest tests/unit",
     "live_health_cmd": "curl -sf http://127.0.0.1:8080/health",
@@ -137,7 +139,7 @@ python3 -I -B "<本技能目录>/scripts/g2o.py" doctor   # Windows: py -3 -I -B
 }
 ```
 
-优先级为 `命令行参数 > 项目配置 > 全局配置 > 自动发现`。`gitleaks_config`（你自己的 gitleaks 规则文件，在默认规则之外追加）只能写在全局配置里，仓库内的 `.gitleaks.toml` / `.gitleaksignore` 不会被采用。
+优先级为 `命令行参数 > 项目配置 > 全局配置 > 自动发现`。`gitleaks_config`（在默认规则之外追加的自定义规则）和 `gitleaks_bin`（离线环境指定的本地 `gitleaks` 可执行文件路径）**只能写在全局配置里**，仓库内的 `.gitleaks.toml` / `.gitleaksignore` 不会被采用。`secret_scan` 默认 `true`；设为 `false` 后跳过 `gitleaks` 与私网检查（镜像仍自动过滤 `.env`/私钥等黑名单路径），并默认输出黄色提醒，可设 `"warn_scan_disabled": false`（或在 AI 提醒中勾选“不再提示”）关闭该提醒。
 
 ---
 
