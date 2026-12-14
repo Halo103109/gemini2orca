@@ -73,9 +73,17 @@ sequenceDiagram
 - **`gitleaks` v8**（8.19+）：外发动作（`dispatch`、`reply`、`land --notify-session`、`mirror push`）必需；本地只读诊断、审查、预览与 `discard` 不需要。安装：macOS `brew install gitleaks`，Windows `winget install --id Gitleaks.Gitleaks -e`，Linux 从 [gitleaks Releases](https://github.com/gitleaks/gitleaks/releases) 下载并校验后放进 `PATH`
 - **GitHub CLI（可选）**：受保护分支需要走 PR 时使用 `gh`
 
-### 安装到你的宿主
+### 方式一：让 AI 帮你安装（推荐）
 
-先把仓库克隆到任意位置，再在仓库根目录运行标准库安装器。它会自动探测本机宿主，默认创建软链接（Windows 为目录联接），失败时回退为受管复制：
+在你的 AI 编程助手里打开任意项目，直接发送下面这段话：
+
+```text
+请按 https://github.com/Halo103109/gemini2orca 的 README 把 gemini2orca 克隆到本机，并在仓库根目录用 python3 -I -B install.py --host auto（Windows 用 py -3 -I -B）安装到当前宿主。装好后用 orca-loop 技能运行 doctor，检查当前项目的远程 Orca 环境与 gitleaks 是否就绪。
+```
+
+### 方式二：手动安装
+
+把仓库克隆到任意位置，在仓库根目录运行标准库安装器（自动探测本机宿主，默认创建软链接 / Windows 目录联接，失败时回退为受管复制）：
 
 ```bash
 git clone https://github.com/Halo103109/gemini2orca.git
@@ -92,12 +100,6 @@ python3 -I -B install.py --check         # 检查安装状态；卸载用 --unin
 | Cursor | `install.py --host cursor` | `~/.cursor/skills/orca-loop` |
 
 装好后重启宿主（或新开会话）让它重新加载技能；以后更新插件，在克隆目录执行 `git pull` 即可（软链接安装无需重装）。
-
-**让 AI 帮你安装**：在宿主里打开任意项目，发送下面这段话：
-
-```text
-请按 https://github.com/Halo103109/gemini2orca 的 README 把 gemini2orca 克隆到本机，并在仓库根目录用 python3 -I -B install.py --host auto（Windows 用 py -3 -I -B）安装到当前宿主。装好后用 orca-loop 技能运行 doctor，检查当前项目的远程 Orca 环境与 gitleaks 是否就绪。
-```
 
 ### 运行 `doctor` 检查环境
 
