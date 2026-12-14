@@ -1,0 +1,36 @@
+{
+  "name": "gemini2orca",
+  "owner": {
+    "name": "Halo103109",
+    "url": "https://github.com/Halo103109"
+  },
+  "metadata": {
+    "description": "Pair a remote Orca coding agent with local real-environment verification (远程 Orca 编码 + 本地真机验收).",
+    "version": "2.0.0"
+  },
+  "plugins": [
+    {
+      "name": "gemini2orca",
+      "source": "./",
+      "description": "Pair a remote Orca coding agent with local real-environment verification: sanitized feature-branch dispatch, transactional preview, SHA-bound local land, and optional dual-remote sanitized mirror sync.",
+      "version": "2.0.0",
+      "author": {
+        "name": "Halo103109",
+        "url": "https://github.com/Halo103109"
+      },
+      "homepage": "https://github.com/Halo103109/gemini2orca",
+      "repository": "https://github.com/Halo103109/gemini2orca",
+      "license": "MIT",
+      "keywords": [
+        "orca",
+        "remote-agent",
+        "verification",
+        "code-review",
+        "git",
+        "mirror-sync",
+        "sanitization",
+        "agent-skills"
+      ]
+    }
+  ]
+}
