@@ -1,6 +1,6 @@
-"""Hermetic fixtures for the v2 suite: real Git repositories, a fake Orca and a fake gitleaks, no network.
+"""Hermetic test fixtures: real Git repositories, a fake Orca and a fake gitleaks, no network.
 
-The real gitleaks binary is exercised by tests/verify_v2_gitleaks.py; here a small in-process fake stands in for
+The real gitleaks binary is exercised by tests/verify_gitleaks_integration.py; here a small in-process fake stands in for
 it so the offline suite runs identically on Windows, macOS and Linux with zero skips.
 """
 
@@ -104,10 +104,10 @@ class FakeOrca:
 class RepoCase(unittest.TestCase):
     """A work tree `repo` whose sole remote `origin` is a bare repository at <tmp>/acme/app.git."""
 
-    real_gitleaks = False  # verify_v2_gitleaks.py runs the real binary
+    real_gitleaks = False  # verify_gitleaks_integration.py runs the real binary
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(prefix="g2o_v2_", ignore_cleanup_errors=True)
+        tmp = tempfile.TemporaryDirectory(prefix="g2o_", ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         home = self.tmp / "home"

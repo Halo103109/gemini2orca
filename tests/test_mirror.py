@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from support_v2 import CANARY, RepoCase, git, write
+from support import CANARY, RepoCase, git, write
 
 
 class MirrorCase(RepoCase):

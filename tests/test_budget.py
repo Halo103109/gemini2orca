@@ -1,7 +1,7 @@
 """Codebase size budget guard (defined in ROADMAP.md Section 5).
 
-Phase 0 runs in report-only mode so v1.x stays green while tracking exact non-empty
-line counts. Phase 2 flips ENFORCE_BUDGET = True when the v2.0 cutover completes.
+Enforced since the v2.0.0 cutover (Phase 2): core, production and test Python must stay within their
+non-empty line budgets. SKILL.md and README.md physical line counts are a soft reminder only.
 """
 
 from __future__ import annotations
@@ -10,11 +10,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ENFORCE_BUDGET = False
+ENFORCE_BUDGET = True
 
 MAX_CORE_LINES = 1700
 MAX_PROD_LINES = 2200
 MAX_TEST_LINES = 1600
+SOFT_DOC_LINES = {"skills/orca-loop/SKILL.md": 150, "README.md": 200}
 
 
 def non_empty_lines(path: Path) -> int:
@@ -50,6 +51,9 @@ class TestBudget(unittest.TestCase):
             f"\n[budget:{mode}] core={core}/{MAX_CORE_LINES} "
             f"prod={prod}/{MAX_PROD_LINES} tests={tests}/{MAX_TEST_LINES}"
         )
+        for rel, limit in SOFT_DOC_LINES.items():
+            lines = len((ROOT / rel).read_text(encoding="utf-8").splitlines())
+            print(f"[budget:soft] {rel}={lines}/{limit}" + ("" if lines <= limit else " (over the soft limit)"))
         if ENFORCE_BUDGET:
             self.assertLessEqual(core, MAX_CORE_LINES, f"Core Python exceeds {MAX_CORE_LINES} non-empty lines")
             self.assertLessEqual(prod, MAX_PROD_LINES, f"Total production Python exceeds {MAX_PROD_LINES} non-empty lines")

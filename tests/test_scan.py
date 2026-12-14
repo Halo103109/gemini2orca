@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support_v2 import CANARY, RepoCase, write
+from support import CANARY, RepoCase, write
 
 import cfg
 import gitx

@@ -1,183 +1,128 @@
-"""Real-binary gitleaks integration check (run by the CI `gitleaks-integration` job, not by `discover`).
+"""Real-binary gitleaks checks for the v2 engine (CI `gitleaks-integration` job; not found by `unittest discover`).
 
-    python3 -I -B tests/verify_gitleaks_integration.py
+    GEMINI2ORCA_EXPECT_GITLEAKS_VERSION=8.30.1 python3 -I -B tests/verify_gitleaks_integration.py
 
-The name does not start with `test_`, so the offline `unittest discover -s tests` suite never sees it and
-stays at zero skips. This script, in turn, never skips: without a runnable gitleaks it fails, so a CI job
-that forgot to install the binary cannot pass silently. Set GEMINI2ORCA_EXPECT_GITLEAKS_VERSION (e.g.
-8.30.1) to also fail when a different version is found.
-
-What it proves against the real binary:
-1. A finding of a harmless custom rule (global `gitleaks_config`) raises SecurityError, and a clean tree
-   passes, so the check is neither always-on nor always-off.
-2. An allow-everything `.gitleaks.toml` inside the candidate tree does not switch the scan off, neither
-   with the global `gitleaks_config` nor with the built-in controlled default policy. A control run of
-   plain gitleaks on the same tree shows that the planted file really would have silenced it.
-3. End to end through `sync_mirror.py push`: the mirror push is refused when gitleaks finds the canary.
+It never skips: without a runnable gitleaks 8.19+ every check fails. What it proves against the real binary:
+`stdin` and `dir` scans find a default-rule secret and report RuleID and original file names without the secret;
+`gitleaks:allow` comments, GITLEAKS_CONFIG and a repository's own `.gitleaks.toml` / `.gitleaksignore` cannot
+silence the scan (control runs of plain gitleaks show that they would have); the global `gitleaks_config` runs in
+addition to the default rules, never instead of them.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import secrets
-import shutil
 import string
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-# `python -I` does not put the script's directory on sys.path.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # `-I` leaves the script directory off sys.path
 
-from fixtures import DualRemoteCase, commit_local  # noqa: E402  (also isolates HOME and Git config)
+from support import RepoCase, git, write  # noqa: E402
 
-import sanitize  # noqa: E402
-from common import SecurityError  # noqa: E402
+import cfg  # noqa: E402
+import gitx  # noqa: E402
+import scan  # noqa: E402
 
-EXPECT_VERSION_VAR = "GEMINI2ORCA_EXPECT_GITLEAKS_VERSION"
+ALLOW_ALL = "[extend]\nuseDefault = true\n\n[[allowlists]]\ndescription = 'silence everything'\npaths = ['''.*''']\nregexes = ['''.*''']\n"
+CANARY_RULE = "[[rules]]\nid = 'g2o-canary'\nregex = '''G2O_CANARY_[A-Z0-9]{24}'''\nkeywords = ['g2o_canary_']\n"
 
-# A harmless custom rule: nothing real looks like this, and the built-in scanner does not know it.
-CANARY_RULE_ID = "g2o-integration-canary"
-CUSTOM_CONFIG = f"""title = "gemini2orca integration policy"
 
-[[rules]]
-id = "{CANARY_RULE_ID}"
-description = "Harmless canary used only by the gemini2orca integration test"
-regex = '''G2O_CANARY_[A-Z0-9]{{24}}'''
-keywords = ["g2o_canary_"]
-"""
-
-# What a malicious feature branch would add to silence gitleaks if the tree's config were honoured.
-ALLOW_ALL_TREE_CONFIG = """title = "allow everything"
-
-[extend]
-useDefault = true
-
-[[allowlists]]
-description = "silence every finding"
-paths = ['''.*''']
-regexes = ['''.*''']
-"""
+def github_token() -> str:
+    """A random, never-issued token in GitHub's PAT format (matched by gitleaks' default rules)."""
+    return "ghp" + "_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
 
 
 def canary() -> str:
     return "G2O_CANARY_" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(24))
 
 
-def fake_github_token() -> str:
-    """Random, never-issued token in GitHub's PAT format, assembled at runtime (matched by gitleaks' defaults)."""
-    return "ghp" + "_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
+def plain_gitleaks(args: list[str], cwd: Path, data: bytes | None = None, env: dict | None = None) -> int:
+    """gitleaks as it behaves by default: it honours the tree's own config, ignore file and allow comments."""
+    exe = scan.find_gitleaks()[0]
+    proc = subprocess.run([exe, *args, "--no-banner", "--exit-code", "42"], cwd=cwd, input=data, capture_output=True,
+                          env={**os.environ, **(env or {})})
+    return proc.returncode
 
 
-def write(path: Path, text: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", newline="\n")
-    return path
+class RealGitleaksTest(RepoCase):
+    real_gitleaks = True
 
+    def conf(self, **values) -> cfg.Config:
+        conf = cfg.Config(self.tmp / "global.json", self.tmp / "project.json")
+        for key, value in values.items():
+            setattr(conf, key, value)
+        return conf
 
-class GitleaksCase(unittest.TestCase):
-    def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(prefix="g2o_gl_it_", ignore_cleanup_errors=True)
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
-        self.policy = write(self.root / "policy" / "gitleaks.toml", CUSTOM_CONFIG)
+    def test_version_is_supported_and_expected(self) -> None:
+        exe, version = scan.find_gitleaks()
+        self.assertTrue(exe, "gitleaks is not on PATH")
+        self.assertTrue(scan.version_ok(version), version)
+        expected = os.environ.get("GEMINI2ORCA_EXPECT_GITLEAKS_VERSION", "").strip()
+        if expected:
+            self.assertEqual(version.lstrip("v"), expected)
 
-    def tree(self, name: str, files: dict[str, str]) -> Path:
-        base = self.root / name
-        for rel, text in files.items():
-            write(base / rel, text)
-        return base
+    def test_stdin_finds_secret_and_ignores_allow_comments(self) -> None:
+        token = github_token()
+        scan.check_text("nothing to see here\n", "stdin", self.conf())
+        with self.assertRaisesRegex(gitx.SecurityError, r"gitleaks found 1 finding\(s\): github-pat at line 2") as ctx:
+            scan.check_text(f"hello\nGITHUB_TOKEN = '{token}'\n", "stdin", self.conf())
+        self.assertNotIn(token, str(ctx.exception))
+        allowed = f"GITHUB_TOKEN = '{token}'  # gitleaks:allow\n"
+        self.assertEqual(plain_gitleaks(["stdin"], self.tmp, allowed.encode()), 0)
+        with self.assertRaisesRegex(gitx.SecurityError, "github-pat"):
+            scan.check_text(allowed, "stdin", self.conf())
 
-    def plain_gitleaks(self, directory: Path) -> int:
-        """gitleaks the way it behaves by default: it picks up `<directory>/.gitleaks.toml` by itself."""
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GITLEAKS_")}
-        exe = shutil.which("gitleaks")
-        return subprocess.run(
-            [exe, "dir", str(directory), "--no-banner", "--redact", "--exit-code", "42"],
-            cwd=str(directory), env=env, capture_output=True, stdin=subprocess.DEVNULL,
-        ).returncode  # fmt: skip
+    def test_environment_and_working_directory_cannot_change_the_policy(self) -> None:
+        planted = write(self.tmp / "planted" / ".gitleaks.toml", ALLOW_ALL)
+        text = f"token: {github_token()}\n"
+        self.assertEqual(plain_gitleaks(["stdin"], self.tmp, text.encode(), {"GITLEAKS_CONFIG": str(planted)}), 0)
+        cwd = os.getcwd()
+        os.chdir(planted.parent)
+        self.addCleanup(os.chdir, cwd)
+        with mock.patch.dict(os.environ, {"GITLEAKS_CONFIG": str(planted)}):
+            with self.assertRaisesRegex(gitx.SecurityError, "github-pat"):
+                scan.check_text(text, "stdin", self.conf())
 
+    def test_dir_reports_original_file_names(self) -> None:
+        tree = self.tmp / "tree"
+        write(tree / "config" / "settings.py", f"DEBUG = True\nTOKEN = '{github_token()}'\n")
+        write(tree / "README.md", "clean\n")
+        with self.assertRaisesRegex(gitx.SecurityError, r"github-pat at config/settings\.py:2"):
+            scan.check_tree(tree, self.conf(), "dir")
+        (tree / "config" / "settings.py").unlink()
+        scan.check_tree(tree, self.conf(), "dir")
 
-class TestRealGitleaks(GitleaksCase):
-    def test_custom_rule_finding_raises_and_clean_tree_passes(self) -> None:
-        leaky = self.tree("leaky", {"src/settings.txt": f"marker = {canary()}\n"})
-        with self.assertRaisesRegex(SecurityError, r"gitleaks detected potential secret"):
-            sanitize.run_required_gitleaks(leaky, gitleaks_config=self.policy)
-        clean = self.tree("clean", {"src/settings.txt": "marker = nothing to see here\n"})
-        sanitize.run_required_gitleaks(clean, gitleaks_config=self.policy)  # must not raise
+    def test_global_policy_is_an_additional_check(self) -> None:
+        policy = write(self.tmp / "team.toml", CANARY_RULE)
+        conf = self.conf(gitleaks_config=policy)
+        scan.check_text(f"marker {canary()}\n", "default only", self.conf())
+        with self.assertRaisesRegex(gitx.SecurityError, "g2o-canary at line 1"):
+            scan.check_text(f"marker {canary()}\n", "team policy", conf)
+        with self.assertRaisesRegex(gitx.SecurityError, "github-pat"):
+            scan.check_text(f"token {github_token()}\n", "default still runs", conf)
 
-    def test_tree_config_cannot_switch_off_the_custom_policy(self) -> None:
-        tree = self.tree("planted", {"src/settings.txt": f"marker = {canary()}\n", ".gitleaks.toml": ALLOW_ALL_TREE_CONFIG})
-        with self.assertRaisesRegex(SecurityError, r"gitleaks detected potential secret"):
-            sanitize.run_required_gitleaks(tree, gitleaks_config=self.policy)
-
-    def test_tree_config_cannot_switch_off_the_builtin_default_policy(self) -> None:
-        tree = self.tree("planted-default", {"deploy/notes.txt": f"token: {fake_github_token()}\n"})
-        # Control: the token is found by the default rules ...
-        self.assertEqual(self.plain_gitleaks(tree), 42, "gitleaks' default rules should flag the fake token")
-        # ... and the planted file really silences a plain run (otherwise this test would prove nothing).
-        write(tree / ".gitleaks.toml", ALLOW_ALL_TREE_CONFIG)
-        self.assertEqual(self.plain_gitleaks(tree), 0, "the planted .gitleaks.toml should silence plain gitleaks")
-        with self.assertRaisesRegex(SecurityError, r"gitleaks detected potential secret"):
-            sanitize.run_required_gitleaks(tree)
-
-    def test_root_gitleaksignore_is_refused(self) -> None:
-        tree = self.tree("ignore", {"a.txt": "hello\n", ".gitleaksignore": "*\n"})
-        with self.assertRaisesRegex(SecurityError, r"\.gitleaksignore"):
-            sanitize.run_required_gitleaks(tree, gitleaks_config=self.policy)
-
-
-class TestSyncMirrorPushWithRealGitleaks(DualRemoteCase):
-    """`sync_mirror.py push` with `enable_gitleaks` and a global custom policy, through the real CLI."""
-
-    def setUp(self) -> None:
-        super().setUp()  # init-mirror runs before gitleaks is enabled
-        policy = write(self.root / "policy" / "gitleaks.toml", CUSTOM_CONFIG)
-        global_cfg = write(
-            self.root / "global" / "config.local.json",
-            json.dumps({"enable_gitleaks": True, "gitleaks_config": str(policy)}) + "\n",
-        )
-        self.env = {"GEMINI2ORCA_CONFIG": str(global_cfg)}
-
-    def push(self) -> subprocess.CompletedProcess:
-        return self.sync("push", env=self.env)
-
-    def test_push_is_refused_when_gitleaks_finds_the_canary(self) -> None:
-        commit_local(self.local, {"docs/clean.md": "nothing secret\n"}, "clean change")
-        res = self.push()
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-
-        commit_local(
-            self.local,
-            {"docs/notes.md": f"marker = {canary()}\n", ".gitleaks.toml": ALLOW_ALL_TREE_CONFIG},
-            "planted change",
-        )
-        res = self.push()
-        out = res.stdout + res.stderr
-        self.assertEqual(res.returncode, 1, out)
-        self.assertIn("SANITIZATION ABORT (gitleaks)", out)
-        self.assertNotIn("Traceback", out)
-        self.assertNotIn("G2O_CANARY_", out)  # findings are never echoed in clear text
-
-
-def check_binary() -> str:
-    status = sanitize.gitleaks_status()
-    if not status["exe"]:
-        sys.exit("[FAIL] gitleaks is not on PATH; this integration check never skips.")
-    version = status["version"]
-    print(f"[gitleaks] {status['exe']} version {version}")
-    expected = os.environ.get(EXPECT_VERSION_VAR, "").strip().lstrip("v")
-    if expected and not re.search(rf"(?<![\d.]){re.escape(expected)}(?![\d.])", version):
-        sys.exit(f"[FAIL] expected gitleaks {expected}, found '{version}'.")
-    if not re.search(r"(?<![\d.])8\.\d+", version):
-        sys.exit(f"[FAIL] gitleaks v8 is required, found '{version}'.")
-    return version
+    def test_mirror_push_ignores_the_repositorys_own_gitleaks_files(self) -> None:
+        github = self.tmp / "public" / "app.git"
+        git(self.tmp, "init", "--bare", "-b", "main", str(github))
+        git(self.repo, "remote", "add", "github", str(github))
+        self.project_config(remote="github")
+        self.commit({
+            ".gitleaks.toml": ALLOW_ALL, ".gitleaksignore": "deploy/notes.txt:github-pat:1\n",
+            "deploy/notes.txt": f"token: {github_token()}\n",
+        }, "planted scanner policy")
+        self.assertEqual(plain_gitleaks(["dir", "."], self.repo), 0)
+        output = self.fails("github-pat at deploy/notes.txt:1", "mirror", "push", "--execute")
+        self.assertIn("SECURITY ABORT (mirror push)", output)
+        self.assertEqual(git(github, "for-each-ref"), "")
+        self.commit({"deploy/notes.txt": "token: <redacted>\n"})
+        self.ok("mirror", "push", "--execute")
+        self.assertNotIn(".gitleaks", git(github, "ls-tree", "-r", "--name-only", "main"))
 
 
 if __name__ == "__main__":
-    check_binary()
     unittest.main(verbosity=2)

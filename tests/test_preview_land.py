@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 
-from support_v2 import CANARY, RepoCase, git, write
+from support import CANARY, RepoCase, git, write
 
 
 class FlowCase(RepoCase):

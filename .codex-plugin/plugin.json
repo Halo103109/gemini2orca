@@ -1,7 +1,7 @@
 {
   "name": "gemini2orca",
-  "version": "1.1.0",
-  "description": "Pair a remote Orca coding agent with local real-environment verification: sanitized feature-branch dispatch, bounded waits, transactional preview with diff review, SHA-bound approval, safe single-repo pull and sanitized dual-remote mirror sync. Pure Python 3 standard library, Windows / macOS / Linux.",
+  "version": "2.0.0",
+  "description": "Pair a remote Orca coding agent with local real-environment verification: gitleaks-scanned feature-branch dispatch, bounded waits, full-diff review, in-place preview and a fast-forward land of the exact verified commit, plus an optional sanitized dual-remote mirror. Pure Python 3.10+ standard library, Windows / macOS / Linux.",
   "author": {
     "name": "Halo103109",
     "url": "https://github.com/Halo103109"
@@ -23,7 +23,7 @@
   "interface": {
     "displayName": "Gemini2Orca",
     "shortDescription": "Remote Orca coding, local real-environment verification",
-    "longDescription": "Gemini2Orca lets a remote Orca agent write code on a feature branch while your local machine stays the verifier. It sanitizes every task before dispatch, waits with bounded commands, previews the feature branch transactionally after you review the full diff, runs offline tests plus live service and browser checks, and approves the merge only for the exact commit you verified. Single GitHub repositories pull with a collision-checked fast-forward; dual-remote projects sync through a sanitized mirror. Skills: orca-loop (full loop), handoff-orca, verify-live and sync-mirror.",
+    "longDescription": "Gemini2Orca lets a remote Orca agent write code on a feature branch while your local machine stays the verifier. Outgoing text is checked by gitleaks v8 and private-network rules before dispatch; you review the full diff, preview the exact commit in place with your own .env and services, verify offline tests plus live service and browser checks, then land only that verified commit with a local fast-forward push. One self-contained skill: orca-loop.",
     "developerName": "Halo103109",
     "category": "Developer Tools",
     "capabilities": [
@@ -33,9 +33,9 @@
     ],
     "websiteURL": "https://github.com/Halo103109/gemini2orca",
     "defaultPrompt": [
-      "Use gemini2orca to check whether this machine is ready to work with remote Orca.",
-      "Use orca-loop: send a sanitized task to remote Orca, then verify its branch here before approving.",
-      "Use verify-live to review and test the remote Orca feature branch in this local environment."
+      "Use orca-loop to check whether this machine is ready to work with remote Orca.",
+      "Use orca-loop: send this task to remote Orca, then verify its branch here before landing it.",
+      "Use orca-loop to review and verify the remote Orca feature branch in this local environment."
     ],
     "logo": "./assets/logo.svg",
     "composerIcon": "./assets/logo.svg"

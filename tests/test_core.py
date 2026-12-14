@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from unittest import mock
 
-from support_v2 import SCRIPTS, RepoCase, git, write
+from support import SCRIPTS, RepoCase, git, write
 
 import cfg
 import gitx

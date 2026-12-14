@@ -1,13 +1,13 @@
 {
   "name": "gemini2orca",
   "displayName": "Gemini2Orca",
-  "version": "1.1.0",
-  "description": "跨平台（Windows / macOS / Linux）把远程 Orca 写代码与本地真机验证接在一起，同时支持 Antigravity 与 OpenAI Codex、Claude Code 等 Agent Skills 宿主。纯 Python 3 零依赖复用本机登录态，提供事务式特性分支预览与回滚所有权保护、SHA 绑定放行、有界 wait 等待、单仓安全拉齐与双端脱敏同步。启用后打开本地项目，输入 /orca-loop <任务描述> 或用自然语言即可跑完整闭环，也可按需单步触发。",
+  "version": "2.0.0",
+  "description": "把远程 Orca 编码代理与本地真实环境验收接在一起：远程只在特性分支开发，本地审完整 Diff、原地预览并真机验证后，只把验过的精确提交快进落地。外发内容经 gitleaks v8 与私网地址检查，可选双远端脱敏镜像。纯 Python 3.10+ 标准库，支持 Antigravity、OpenAI Codex、Claude Code、Cursor，Windows / macOS / Linux 通用。",
   "repository": "https://github.com/Halo103109/gemini2orca",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/orca-loop 把当前定位的问题脱敏派给远程 Orca 开发，完成后拉回本地真机复测，通过后放行合并并同步代码",
-    "检查本机 gemini2orca 联动环境与登录态是否就绪",
-    "把远程 Orca 特性分支拉回本地真实环境复测，没问题就放行合并并拉齐代码"
+    "/orca-loop 把当前定位的问题派给远程 Orca 在特性分支开发，完成后拉回本地真机验收，通过就落地",
+    "检查本机 gemini2orca 与远程 Orca 的联动环境是否就绪",
+    "把远程 Orca 特性分支拉回本地真实环境验收，先告诉我结论"
   ]
 }

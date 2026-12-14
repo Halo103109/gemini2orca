@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support_v2 import CANARY, RepoCase, git, write
+from support import CANARY, RepoCase, git, write
 
 import gitx
 import orca

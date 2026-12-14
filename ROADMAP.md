@@ -58,8 +58,8 @@
 
 ## 6. 演进路线
 
-- **Phase 0（已完成 · `v1.2.0` 准备）**：落盘 `ROADMAP.md` 与 `README.md` 入口链接，CI 接入仅报告模式的 `tests/test_budget.py`，冻结 v1 功能增长。
-- **Phase 1（进行中 · `v2.0` 核心瘦身与多宿主打包）**：
-  - 核心引擎：在 `skills/orca-loop/scripts/` 重建精简核心（`g2o`/`gitx`/`cfg`/`scan`/`orca`/`preview`/`land`）与可选 `mirror.py`，全面切换 `gitleaks` v8 接管外发内容扫描，本地 `g2o land` 直接快进落地，重组模块化测试；
-  - 多宿主打包：交付标准库 `install.py`（默认软链/目录联接、失败回退复制）、Claude Code 清单、按需 `references/` 手册与 v1→v2 迁移指南。
-- **Phase 2（`v2.0.0` 正式切流发布）**：移除旧 v1 脚本、多余技能与按版本号堆叠的旧测试，合并为唯一自包含技能 `skills/orca-loop/`，瘦身 `README.md`（保留去宿主化 Mermaid 时序图），开启 CI 预算强制门禁并在 Antigravity / Codex / Claude Code / Cursor 四宿主验收发布。
+`v2.0.0` 已交付 Phase 0～2，后续新能力一律按第 5 节准入清单评审。
+
+- **Phase 0（已完成）**：落盘 `ROADMAP.md`，CI 接入仅报告模式的 `tests/test_budget.py`，冻结 v1 功能增长。
+- **Phase 1（已完成）**：在 `skills/orca-loop/scripts/` 重建精简核心（`g2o`/`gitx`/`cfg`/`scan`/`orca`/`preview`/`land`）与可选 `mirror.py`，外发扫描全面交给 `gitleaks` v8，本地 `g2o land` 快进落地；交付标准库 `install.py`、Claude Code 清单、按需 `references/` 手册与 v1→v2 迁移指南。
+- **Phase 2（已完成 · `v2.0.0`）**：移除 v1 脚本、多余技能与按版本号堆叠的旧测试，收口为唯一自包含技能 `skills/orca-loop/`；瘦身 `README.md`（保留去宿主化 Mermaid 时序图）；四份插件清单统一为 `2.0.0`；CI 预算门禁切换为强制模式。
