@@ -94,6 +94,20 @@ class ConfigTest(RepoCase):
             with self.assertRaisesRegex(gitx.ConfigError, message):
                 self.load()
 
+    def test_verify_hints_merge_project_over_global_and_fail_closed(self) -> None:
+        write(self.tmp / "global.json", json.dumps({"verify": {"offline_cmd": "make test", "backend_url": "http://localhost:8000"}}))
+        self.project_config(verify={"offline_cmd": "pytest -q", "frontend_url": "http://localhost:5173"})
+        with mock.patch.dict(os.environ, {"GEMINI2ORCA_CONFIG": str(self.tmp / "global.json")}):
+            conf = self.load()
+        self.assertEqual(conf.verify, {"offline_cmd": "pytest -q", "backend_url": "http://localhost:8000",
+                                       "frontend_url": "http://localhost:5173"})
+        self.assertEqual(conf.legacy_keys, [])
+        for bad, message in (("make", "must be a JSON object"), ({"offline_cmd": 1}, "non-empty string"),
+                             ({"offline_cmd": " "}, "non-empty string"), ({"remote_test": "x"}, "unknown setting 'verify.remote_test'")):
+            self.project_config(verify=bad)
+            with self.assertRaisesRegex(gitx.ConfigError, message):
+                self.load()
+
     def test_legacy_keys_are_reported_by_name_only(self) -> None:
         self.project_config(enable_gitleaks=False, label="super-secret-label", agent="codex")
         write(cfg.legacy_global_path(), json.dumps({"allow_redact_paths": ["x"]}))

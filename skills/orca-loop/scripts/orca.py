@@ -40,8 +40,11 @@ def find_orca() -> str:
     found = shutil.which("orca") or ""
     if sys.platform == "win32" and found.lower().endswith(batch):
         found = ""
-    fallback = Path.home() / ".config" / "orca" / "cli" / "bin" / "orca"
-    return found or (str(fallback) if fallback.is_file() else "")
+    fallbacks = [Path.home() / ".config" / "orca" / "cli" / "bin" / "orca"]
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        # Orca Desktop's per-user install; GUI hosts often start without it on PATH.
+        fallbacks.insert(0, Path(os.environ["LOCALAPPDATA"]) / "Programs" / "orca" / "resources" / "bin" / "orca.exe")
+    return found or next((str(path) for path in fallbacks if path.is_file()), "")
 
 
 def _run(argv: list[str], timeout: float = 180) -> subprocess.CompletedProcess:
@@ -94,11 +97,14 @@ def token(value: str, flag: str) -> str:
     return value
 
 
-def remote_slug(repo: gitx.Repo, remote: str) -> str:
-    """`owner/repo` of a remote's URL, lower-case ('' when the URL has no such shape)."""
-    url = gitx.out(repo.root, "remote", "get-url", remote, check=False)
-    match = _SLUG_RE.search(url.strip())
+def slug_of(text: str) -> str:
+    """`owner/repo` of a URL or path, lower-case ('' when it has no such shape); accepts Windows paths."""
+    match = _SLUG_RE.search(str(text).strip().replace("\\", "/"))
     return match.group(1).lower() if match else ""
+
+
+def remote_slug(repo: gitx.Repo, remote: str) -> str:
+    return slug_of(gitx.out(repo.root, "remote", "get-url", remote, check=False))
 
 
 @dataclass
@@ -149,7 +155,7 @@ def _pick_env(exe: str, conf, cli: str) -> tuple[str, str]:
 def _repo_slugs(record: dict) -> set[str]:
     identity = _obj(record.get("gitRemoteIdentity"))
     texts = (identity.get("remoteUrl"), identity.get("canonicalKey"), _obj(record.get("repoIcon")).get("label"))
-    return {m.group(1).lower() for t in texts if t and (m := _SLUG_RE.search(str(t).strip()))}
+    return {slug for text in texts if text and (slug := slug_of(text))}
 
 
 def _selector_matches(selector: str, record: dict) -> bool:

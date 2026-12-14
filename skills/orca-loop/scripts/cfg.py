@@ -21,9 +21,10 @@ STRING_KEYS = frozenset({
     "remote_test_cmd", "dispatch_extra_instructions", "gitleaks_config",
 })
 LIST_KEYS = frozenset({"extra_redact_patterns", "extra_blocked_paths"})
+VERIFY_KEYS = frozenset({"offline_cmd", "live_health_cmd", "backend_url", "frontend_url"})
 LEGACY_SECURITY_KEYS = frozenset({"enable_gitleaks", "allow_redact_paths", "replace_allow_redact_paths"})
 LEGACY_KEYS = LEGACY_SECURITY_KEYS | {
-    "mirror_remote", "github_remote", "github_repo", "mirror_base_branch", "github_branch", "label", "verify",
+    "mirror_remote", "github_remote", "github_repo", "mirror_base_branch", "github_branch", "label",
     "watch_paths",
 }
 
@@ -59,6 +60,7 @@ class Config:
     extra_redact_patterns: list[re.Pattern] = field(default_factory=list)
     extra_blocked_paths: list[re.Pattern] = field(default_factory=list)
     gitleaks_config: Path | None = None
+    verify: dict[str, str] = field(default_factory=dict)  # local verification hints, project over global
     legacy_keys: list[str] = field(default_factory=list)
 
     def get(self, key: str) -> str:
@@ -98,6 +100,8 @@ def _merge(conf: Config, label: str, path: Path, data: dict) -> None:
         where = f"'{key}' in {label} '{path}'"
         if key in LEGACY_KEYS:
             conf.legacy_keys.append(f"{label}: {key}")
+        elif key == "verify":
+            _merge_verify(conf, where, value)
         elif key in LIST_KEYS:
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                 raise ConfigError(f"FAIL-CLOSED: {where} must be a list of strings.")
@@ -120,6 +124,17 @@ def _merge(conf: Config, label: str, path: Path, data: dict) -> None:
         else:
             conf.values[key] = value.strip()
             conf.sources[key] = label
+
+
+def _merge_verify(conf: Config, where: str, value: object) -> None:
+    if not isinstance(value, dict):
+        raise ConfigError(f"FAIL-CLOSED: {where} must be a JSON object.")
+    for name, item in value.items():
+        if name not in VERIFY_KEYS:
+            raise ConfigError(f"FAIL-CLOSED: unknown setting 'verify.{name}' ({where}); use {', '.join(sorted(VERIFY_KEYS))}.")
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"FAIL-CLOSED: 'verify.{name}' ({where}) must be a non-empty string.")
+        conf.verify[name] = item.strip()
 
 
 @dataclass

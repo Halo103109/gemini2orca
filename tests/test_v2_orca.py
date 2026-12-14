@@ -3,8 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
 
-from support_v2 import CANARY, RepoCase, write
+from support_v2 import CANARY, RepoCase, git, write
+
+import gitx
+import orca
+
+_find_orca = orca.find_orca  # RepoCase replaces it with a fake
 
 
 class OrcaCase(RepoCase):
@@ -68,6 +79,13 @@ class DispatchTest(OrcaCase):
         self.orca.answers["repo list"] = (0, {"ok": True, "result": {"repos": [{"id": "z", "displayName": "app"}]}})
         self.assertIn("remote is acme/app: 0 match(es)", self.dispatch()[1])
         self.assertEqual(self.dispatch("--orca-repo", "name:app")[0], 0)
+
+    def test_windows_remote_paths_yield_owner_and_repo(self) -> None:
+        git(self.repo, "remote", "set-url", "origin", "C:\\Users\\dev\\acme\\app.git")
+        self.assertEqual(orca.remote_slug(gitx.open_repo(str(self.repo)), "origin"), "acme/app")
+        record = {"gitRemoteIdentity": {"remoteUrl": "D:\\repos\\Acme\\App.git\\"}}
+        self.assertEqual(orca._repo_slugs(record), {"acme/app"})
+        self.assertEqual(orca.slug_of("https://github.com/acme/app.git"), "acme/app")
 
     def test_argument_validation(self) -> None:
         for bad in ("0", "-3", "abc", "1.5"):
@@ -154,3 +172,15 @@ class SessionTest(OrcaCase):
         self.assertIn("[QUERY FAILED] orca worktree ps exited 1", self.ok("status"))
         self.orca.answers["status"] = (1, {"ok": False})
         self.assertIn("[QUERY FAILED]", json.loads(self.ok("status", "--json"))["orca"])
+
+
+class FindOrcaTest(unittest.TestCase):
+    def test_windows_desktop_install_is_found_when_not_on_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = write(Path(tmp) / "Programs" / "orca" / "resources" / "bin" / "orca.exe", "")
+            env = {"LOCALAPPDATA": tmp, "HOME": tmp, "USERPROFILE": tmp, "ORCA_EXE": ""}
+            with mock.patch.dict(os.environ, env), mock.patch.object(orca.shutil, "which", return_value=None):
+                with mock.patch.object(sys, "platform", "win32"):
+                    self.assertEqual(_find_orca(), str(exe))
+                with mock.patch.object(sys, "platform", "linux"):
+                    self.assertEqual(_find_orca(), "")
