@@ -365,7 +365,16 @@ class TestPortableNames(V110Case):
                 self.assertEqual(sync_mirror._decode_git_path(good.encode()), good)
 
     def test_reserved_name_from_remote_is_refused_before_touching_disk(self) -> None:
-        tip = push_remote(self.github_bare, "feat/reserved", {"docs/NUL.txt": "x\n", "ok.txt": "y\n"})
+        # Built with `mktree`: Git for Windows' index silently drops such names, a tree object keeps them.
+        bare, base = self.github_bare, tip_of(self.github_bare, "main")
+        added = b"".join(
+            f"100644 blob {git_out(bare, 'hash-object', '-w', '--stdin', input_bytes=data)}\t{name}".encode() + b"\x00"
+            for name, data in (("NUL.txt", b"x\n"), ("ok.txt", b"y\n"))
+        )
+        tree = git_out(bare, "mktree", "-z", input_bytes=git(bare, "ls-tree", "-z", base).stdout + added)
+        tip = git_out(bare, "commit-tree", tree, "-p", base, "-m", "reserved name")
+        git(bare, "update-ref", "refs/heads/feat/reserved", tip)
+        self.assertIn("NUL.txt", git_out(bare, "ls-tree", "--name-only", tip).splitlines())
         self.fail_with("UNSUPPORTED PATH", "preview", "--branch", "feat/reserved", "--apply", "--expect-sha", tip)
         self.assertFalse((self.local / "ok.txt").exists())
         self.assertFalse(self.preview_file.exists())
