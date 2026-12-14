@@ -2,15 +2,19 @@ name: test
 
 on:
   push:
+    branches: ["**"]   # main and every feature branch
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer run of the same branch or pull request supersedes the older one. Push and pull_request runs are
+# grouped separately, and runs of main and release tags are never cancelled, so each of them gets a result.
 concurrency:
-  group: test-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   unittest:
@@ -23,10 +27,10 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.10", "3.x"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - name: Show versions
@@ -36,6 +40,75 @@ jobs:
       - name: Run offline tests
         run: python -I -B -m unittest discover -s tests -v
       - name: Check that the tests left no files behind
+        if: ${{ always() }}
         shell: bash
         run: |
-          test -z "$(git status --porcelain --ignored)" || { git status --porcelain --ignored; exit 1; }
+          set -euo pipefail
+          # Fail on git's own exit code first: an empty output from a failed command is not "clean".
+          if ! leftovers="$(git status --porcelain --ignored)"; then
+            echo "::error::git status --porcelain --ignored failed"
+            exit 1
+          fi
+          if [ -n "$leftovers" ]; then
+            echo "::error::The tests left files behind:"
+            printf '%s\n' "$leftovers"
+            exit 1
+          fi
+          echo "Working tree is clean (ignored files included)."
+
+  gitleaks-integration:
+    name: gitleaks v8 integration / ubuntu-latest / Python 3.12
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Pinned official release and the SHA-256 published in its gitleaks_<version>_checksums.txt.
+      G2O_GITLEAKS_VERSION: "8.30.1"
+      G2O_GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install gitleaks (pinned version, checksum verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$dir/bin"
+          archive="gitleaks_${G2O_GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 -o "$dir/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${G2O_GITLEAKS_VERSION}/${archive}"
+          echo "${G2O_GITLEAKS_SHA256}  $dir/$archive" | sha256sum -c -
+          tar -xzf "$dir/$archive" -C "$dir/bin" gitleaks
+          echo "$dir/bin" >> "$GITHUB_PATH"
+      - name: Verify gitleaks version
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(gitleaks version)"
+          echo "gitleaks $actual at $(command -v gitleaks)"
+          if [ "$actual" != "$G2O_GITLEAKS_VERSION" ]; then
+            echo "::error::Expected gitleaks $G2O_GITLEAKS_VERSION, found $actual"
+            exit 1
+          fi
+      - name: Run real gitleaks end-to-end checks
+        env:
+          GEMINI2ORCA_EXPECT_GITLEAKS_VERSION: ${{ env.G2O_GITLEAKS_VERSION }}
+        run: python3 -I -B tests/verify_gitleaks_integration.py
+      - name: Check that the checks left no files behind
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! leftovers="$(git status --porcelain --ignored)"; then
+            echo "::error::git status --porcelain --ignored failed"
+            exit 1
+          fi
+          if [ -n "$leftovers" ]; then
+            echo "::error::The checks left files behind:"
+            printf '%s\n' "$leftovers"
+            exit 1
+          fi
+          echo "Working tree is clean (ignored files included)."
