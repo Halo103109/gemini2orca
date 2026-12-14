@@ -4,6 +4,8 @@
 
 它同时是一个 [Antigravity](https://antigravity.google) 插件和一组标准的 Agent Skills，可以直接装进 **Antigravity**、**OpenAI Codex**，也能用于 **Claude Code** 等支持 Agent Skills 的宿主。纯 Python 3 标准库实现，支持 **Windows / macOS / Linux**，零第三方依赖。
 
+> 了解项目的长期定位、真实威胁模型、明确不做（Non-Goals）与 v2.0 精简演进计划，请先阅读 [项目定位与路线图（ROADMAP.md）](ROADMAP.md)。
+
 ---
 
 ## 怎么使用
