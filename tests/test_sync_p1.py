@@ -28,6 +28,11 @@ import sync_mirror
 from common import Gemini2OrcaError, RepoLock, RunResult
 
 
+def preview_apply(case, branch: str) -> list[str]:
+    """`preview --apply` bound to the reviewed tip, as required since v1.1.0."""
+    return ["preview", "--branch", branch, "--apply", "--expect-sha", git_out(case.github_bare, "rev-parse", f"refs/heads/{branch}")]
+
+
 def _dead_pid() -> int:
     proc = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
     proc.wait()
@@ -45,7 +50,7 @@ class TestGitIsolation(DualRemoteCase):
     def test_rejected_branch_hook_does_not_run_on_discard(self) -> None:
         git(self.local, "config", "core.hooksPath", ".husky")
         push_remote(self.github_bare, "feat/hook", {".husky/post-checkout": ("100755", self.HOOK), "app.py": "x = 1\n"})
-        out = self.ok("preview", "--branch", "feat/hook", "--apply")
+        out = self.ok(*preview_apply(self, "feat/hook"))
         self.assertIn("[HIGH-RISK] .husky/post-checkout", out)
         self.ok("discard")
         self.assertFalse(self.hook_ran())
@@ -97,7 +102,7 @@ class TestReview(DualRemoteCase):
 
     def test_printed_workspace_commands_show_the_change(self) -> None:
         push_remote(self.github_bare, "feat/r", {"app.py": "print('remote')\n"})
-        out = self.ok("preview", "--branch", "feat/r", "--apply")
+        out = self.ok(*preview_apply(self, "feat/r"))
         self.assertIn("git diff HEAD --stat", out)
         self.assertEqual(git_out(self.local, "diff", "--stat"), "")
         self.assertIn("app.py", git_out(self.local, "diff", "HEAD", "--stat"))
@@ -105,7 +110,7 @@ class TestReview(DualRemoteCase):
         self.assertIn("+print('remote')", self.ok("review"))
         self.ok("discard")
 
-        out = self.ok("preview", "--branch", "feat/r", "--apply", "--isolated-worktree")
+        out = self.ok(*preview_apply(self, "feat/r"), "--isolated-worktree")
         wt = json.loads((self.local / ".git" / "gemini2orca-preview.json").read_text(encoding="utf-8"))["worktree_path"]
         self.assertIn(f'git -C "{wt}" diff HEAD --stat', out)
         self.assertIn("app.py", git_out(Path(wt), "diff", "HEAD", "--stat"))
@@ -278,7 +283,7 @@ class TestPreviewRecovery(DualRemoteCase):
         for extra in ([], ["--isolated-worktree"]):
             with self.subTest(extra=extra), self._interrupt_after_apply():
                 rc, _, _ = call_main(
-                    sync_mirror, ["preview", "--branch", "feat/p", "--apply", *extra, "--repo-path", str(self.local)]
+                    sync_mirror, [*preview_apply(self, "feat/p"), *extra, "--repo-path", str(self.local)]
                 )
                 self.assertEqual(rc, 130)
                 self.assertEqual(self.porcelain(), "")
@@ -289,7 +294,7 @@ class TestPreviewRecovery(DualRemoteCase):
     def test_discard_recovers_a_hard_crash(self) -> None:
         """The process dies between applying the patch and marking it active."""
         with self._interrupt_after_apply(), mock.patch.object(sync_mirror, "_undo_preview", side_effect=GitErrorStub):
-            call_main(sync_mirror, ["preview", "--branch", "feat/p", "--apply", "--repo-path", str(self.local)])
+            call_main(sync_mirror, [*preview_apply(self, "feat/p"), "--repo-path", str(self.local)])
         self.assertEqual(json.loads(self.preview_file.read_text(encoding="utf-8"))["state"], "applying")
         self.assertNotEqual(self.porcelain(), "")
         self.fail_with("state=applying", "push")
@@ -304,7 +309,7 @@ class TestPreviewRecovery(DualRemoteCase):
         self.assertEqual(git_out(self.local, "for-each-ref", "refs/gemini2orca"), "")
 
     def test_locked_isolated_worktree_is_not_reported_as_discarded(self) -> None:
-        self.ok("preview", "--branch", "feat/p", "--apply", "--isolated-worktree")
+        self.ok(*preview_apply(self, "feat/p"), "--isolated-worktree")
         wt = json.loads(self.preview_file.read_text(encoding="utf-8"))["worktree_path"]
         git(self.local, "worktree", "lock", wt)
         self.fail_with("still registered", "discard")
@@ -315,7 +320,7 @@ class TestPreviewRecovery(DualRemoteCase):
         self.assertFalse(Path(wt).parent.exists())
 
     def test_tampered_worktree_path_is_refused(self) -> None:
-        self.ok("preview", "--branch", "feat/p", "--apply", "--isolated-worktree")
+        self.ok(*preview_apply(self, "feat/p"), "--isolated-worktree")
         record = json.loads(self.preview_file.read_text(encoding="utf-8"))
         victim = self.root / "victim" / "wt"
         victim.mkdir(parents=True)
@@ -326,7 +331,7 @@ class TestPreviewRecovery(DualRemoteCase):
         self.ok("discard")
 
     def test_discard_keeps_files_created_during_the_trial(self) -> None:
-        self.ok("preview", "--branch", "feat/p", "--apply")
+        self.ok(*preview_apply(self, "feat/p"))
         (self.local / "evidence.md").write_text("notes\n", encoding="utf-8")
         (self.local / "n" / "mine.txt").write_text("mine\n", encoding="utf-8")
         (self.local / "conf.py").write_text("my edit\n", encoding="utf-8")
@@ -339,7 +344,7 @@ class TestPreviewRecovery(DualRemoteCase):
         self.assertEqual((self.local / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
 
     def test_force_discard_never_resets_another_branch(self) -> None:
-        self.ok("preview", "--branch", "feat/p", "--apply")
+        self.ok(*preview_apply(self, "feat/p"))
         git(self.local, "stash")
         git(self.local, "checkout", "-b", "other")
         other = commit_local(self.local, {"o.txt": "o\n"})
@@ -349,7 +354,7 @@ class TestPreviewRecovery(DualRemoteCase):
         self.ok("discard")
 
     def test_moved_head_needs_force(self) -> None:
-        self.ok("preview", "--branch", "feat/p", "--apply")
+        self.ok(*preview_apply(self, "feat/p"))
         git(self.local, "commit", "-m", "accidental")
         self.fail_with("HEAD moved", "discard")
         self.ok("discard", "--force")
@@ -365,7 +370,7 @@ class TestPreviewRecovery(DualRemoteCase):
         )
         before = {p: (self.local / p).read_bytes() for p in ("dir/a.txt", "plain", "lnk")}
         for extra in ((), ("--isolated-worktree",)):
-            self.ok("preview", "--branch", "feat/types", "--apply", *extra)
+            self.ok(*preview_apply(self, "feat/types"), *extra)
             self.ok("discard")
             self.assertEqual(self.porcelain(), "")
             self.assertEqual({p: (self.local / p).read_bytes() for p in before}, before)
@@ -375,7 +380,7 @@ class TestPreviewRecovery(DualRemoteCase):
         git(self.local, "rm", "-q", "--cached", "-r", ".")
         git(self.local, "reset", "--hard")
         self.assertIn(b"\r\n", (self.local / "app.py").read_bytes())
-        self.ok("preview", "--branch", "feat/p", "--apply")
+        self.ok(*preview_apply(self, "feat/p"))
         self.ok("discard")
         self.assertEqual(self.porcelain(), "")
 
@@ -387,7 +392,7 @@ class TestPreviewRecovery(DualRemoteCase):
         git(clone, "update-index", "--add", "--cacheinfo", f"160000,{tip},vendor/sub")
         git(clone, "commit", "-m", "submodule")
         git(clone, "push", "origin", "feat/sub")
-        self.assertIn("submodule pointer", self.ok("preview", "--branch", "feat/sub", "--apply"))
+        self.assertIn("submodule pointer", self.ok(*preview_apply(self, "feat/sub")))
         self.assertEqual(json.loads(self.preview_file.read_text(encoding="utf-8"))["skipped_paths"], ["vendor/sub"])
         self.ok("discard")
 
@@ -590,7 +595,7 @@ class TestMisc(DualRemoteCase):
 
     def test_discard_works_without_a_usable_remote(self) -> None:
         push_remote(self.github_bare, "feat/w", {"a.py": "a\n"})
-        self.ok("preview", "--branch", "feat/w", "--apply")
+        self.ok(*preview_apply(self, "feat/w"))
         git(self.local, "remote", "remove", "github")
         self.ok("discard")
         self.assertEqual(self.porcelain(), "")

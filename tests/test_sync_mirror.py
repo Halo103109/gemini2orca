@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-SYNC_SCRIPT = PLUGIN_ROOT / "scripts" / "sync_mirror.py"
+# `fixtures` is imported first: it points HOME (and with it ~/.gitconfig and ~/.gemini/config) at a private
+# temporary directory, so this module is hermetic on its own too (`python -B -m unittest tests.test_sync_mirror`
+# or `python -I -B -m unittest discover -s tests -p test_sync_mirror.py`).
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from fixtures import SYNC_SCRIPT  # noqa: E402
 
 
 def _git(cwd: Path, *args: str, check: bool = True, input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         ["git", "-C", str(cwd), *args],
         input=input_bytes,
+        stdin=subprocess.DEVNULL if input_bytes is None else None,
         capture_output=True,
         shell=False,
     )
@@ -31,6 +37,7 @@ def _git(cwd: Path, *args: str, check: bool = True, input_bytes: bytes | None = 
 def _run_sync(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-I", "-B", str(SYNC_SCRIPT), *args, "--repo-path", str(repo)],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -49,6 +56,12 @@ def _init_repo_with_user(path: Path, branch: str = "main") -> None:
 def _init_bare(path: Path, branch: str = "main") -> None:
     path.mkdir(parents=True, exist_ok=True)
     _git(path, "init", "--bare", "-b", branch)
+
+
+def _apply_args(bare: Path, branch: str) -> list[str]:
+    """`preview --apply` bound to the full SHA of the reviewed branch tip."""
+    sha = _git(bare, "rev-parse", f"refs/heads/{branch}").stdout.decode().strip()
+    return ["preview", "--branch", branch, "--apply", "--expect-sha", sha]
 
 
 class TestSyncMirrorDualRemote(unittest.TestCase):
@@ -188,7 +201,7 @@ class TestSyncMirrorDualRemote(unittest.TestCase):
         (self.local / "keep.ignored_local").write_text("keep ignored local\n", encoding="utf-8")
 
         # Apply transactional preview
-        prev = _run_sync(self.local, "preview", "--branch", "feat/fix-1", "--apply")
+        prev = _run_sync(self.local, *_apply_args(self.github_bare, "feat/fix-1"))
         self.assertEqual(prev.returncode, 0, prev.stderr + prev.stdout)
         self.assertIn(f"VERIFIED_SHA={feat_sha}", prev.stdout)
         self.assertIn("fixed by orca", (self.local / "app.py").read_text(encoding="utf-8"))
@@ -213,7 +226,7 @@ class TestSyncMirrorDualRemote(unittest.TestCase):
         self.assertEqual((self.local / "keep.ignored_local").read_text(encoding="utf-8"), "keep ignored local\n")
 
         # Test isolated-worktree mode as well
-        iso = _run_sync(self.local, "preview", "--branch", "feat/fix-1", "--apply", "--isolated-worktree")
+        iso = _run_sync(self.local, *_apply_args(self.github_bare, "feat/fix-1"), "--isolated-worktree")
         self.assertEqual(iso.returncode, 0, iso.stderr + iso.stdout)
         tx = json.loads((self.local / ".git" / "gemini2orca-preview.json").read_text(encoding="utf-8"))
         wt_path = Path(tx["worktree_path"])
@@ -227,7 +240,7 @@ class TestSyncMirrorDualRemote(unittest.TestCase):
         _git(self.local, "add", "app.py")
         _git(self.local, "commit", "-m", "local conflict")
 
-        conf = _run_sync(self.local, "preview", "--branch", "feat/fix-1", "--apply")
+        conf = _run_sync(self.local, *_apply_args(self.github_bare, "feat/fix-1"))
         self.assertNotEqual(conf.returncode, 0)
         self.assertEqual(_git(self.local, "status", "--porcelain").stdout.decode(), "")
         self.assertFalse((self.local / ".git" / "gemini2orca-preview.json").exists())
@@ -283,7 +296,7 @@ class TestSyncMirrorDualRemote(unittest.TestCase):
         _git(orca, "commit", "-m", "env only")
         _git(orca, "push", "origin", "feat/env-only")
 
-        noop = _run_sync(self.local, "preview", "--branch", "feat/env-only", "--apply")
+        noop = _run_sync(self.local, *_apply_args(self.github_bare, "feat/env-only"))
         self.assertEqual(noop.returncode, 0, noop.stderr + noop.stdout)
         self.assertEqual((self.local / ".env").read_text(encoding="utf-8"), "LOCAL_ONLY=keep_me_safe\n")
         self.assertEqual(_run_sync(self.local, "discard").returncode, 0)
@@ -297,7 +310,7 @@ class TestSyncMirrorDualRemote(unittest.TestCase):
         _git(orca, "push", "origin", "feat/collision")
 
         (self.local / "collide.ignored_local").write_text("local precious data\n", encoding="utf-8")
-        col = _run_sync(self.local, "preview", "--branch", "feat/collision", "--apply")
+        col = _run_sync(self.local, *_apply_args(self.github_bare, "feat/collision"))
         self.assertNotEqual(col.returncode, 0)
         self.assertIn("COLLISION ABORT", col.stderr)
         self.assertEqual((self.local / "collide.ignored_local").read_text(encoding="utf-8"), "local precious data\n")
@@ -338,7 +351,7 @@ class TestSyncMirrorSingleGithubAndWorktree(unittest.TestCase):
         _git(self.orca, "push", "origin", "feat/single")
 
         # Preview works in single-remote GitHub mode!
-        prev = _run_sync(self.local, "preview", "--branch", "feat/single", "--apply")
+        prev = _run_sync(self.local, *_apply_args(self.bare, "feat/single"))
         self.assertEqual(prev.returncode, 0, prev.stderr + prev.stdout)
         self.assertIn("v = 2", (self.local / "main.py").read_text(encoding="utf-8"))
         self.assertEqual(_run_sync(self.local, "discard").returncode, 0)
@@ -347,7 +360,7 @@ class TestSyncMirrorSingleGithubAndWorktree(unittest.TestCase):
         # Linked worktree resolves git_dir != git_common_dir cleanly!
         wt = self.root / "linked_wt"
         _git(self.local, "worktree", "add", "-b", "wt-branch", str(wt), "main")
-        prev_wt = _run_sync(wt, "preview", "--branch", "feat/single", "--apply")
+        prev_wt = _run_sync(wt, *_apply_args(self.bare, "feat/single"))
         self.assertEqual(prev_wt.returncode, 0, prev_wt.stderr + prev_wt.stdout)
         self.assertIn("v = 2", (wt / "main.py").read_text(encoding="utf-8"))
         self.assertEqual(_run_sync(wt, "discard").returncode, 0)

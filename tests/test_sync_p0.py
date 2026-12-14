@@ -12,12 +12,17 @@ import sync_mirror
 from common import GitError, SecurityError
 
 
+def preview_apply(case, branch: str) -> list[str]:
+    """`preview --apply` bound to the reviewed tip, as required since v1.1.0."""
+    return ["preview", "--branch", branch, "--apply", "--expect-sha", git_out(case.github_bare, "rev-parse", f"refs/heads/{branch}")]
+
+
 class TestP01SymlinkSafety(DualRemoteCase):
     """Removing a preview must never follow a symlink, and unsafe incoming links are refused."""
 
     def test_discard_removes_the_link_itself_not_the_tracked_target(self) -> None:
         push_remote(self.github_bare, "feat/link", {"alias.py": ("120000", "app.py"), "d/alias": ("120000", "../conf.py")})
-        self.ok("preview", "--branch", "feat/link", "--apply")
+        self.ok(*preview_apply(self, "feat/link"))
         self.assertTrue(os.path.lexists(self.local / "alias.py"))
         self.ok("discard")
         self.assertFalse(os.path.lexists(self.local / "alias.py"))
@@ -44,7 +49,7 @@ class TestP01SymlinkSafety(DualRemoteCase):
             "created_paths": created,
             "created_dirs": [],
         }
-        self.assertEqual(sync_mirror._rollback_main_workspace(self.local, record), [])
+        self.assertEqual(sync_mirror._rollback_main_workspace(self.local, record, verify=False), [])
         for name in created:
             self.assertFalse(os.path.lexists(self.local / name))
         self.assertEqual(outside.read_text(encoding="utf-8"), "precious\n")
@@ -53,7 +58,7 @@ class TestP01SymlinkSafety(DualRemoteCase):
     def test_conflict_rollback_with_link_keeps_target(self) -> None:
         push_remote(self.github_bare, "feat/conflict", {"app.py": "print('remote')\n", "alias": ("120000", "conf.py")})
         commit_local(self.local, {"app.py": "print('local')\n"})
-        self.fail_with("git apply --3way failed", "preview", "--branch", "feat/conflict", "--apply")
+        self.fail_with("git apply --3way failed", *preview_apply(self, "feat/conflict"))
         self.assertEqual(self.porcelain(), "")
         self.assertFalse(os.path.lexists(self.local / "alias"))
         self.assertEqual((self.local / "conf.py").read_text(encoding="utf-8"), "".join(self.lines))
@@ -72,8 +77,8 @@ class TestP01SymlinkSafety(DualRemoteCase):
             "backslash": "..\\outside",
         }
         for name, target in targets.items():
-            push_remote(self.github_bare, f"feat/{name}", {"lnk": ("120000", target)})
-            for extra in ((), ("--apply",)):
+            tip = push_remote(self.github_bare, f"feat/{name}", {"lnk": ("120000", target)})
+            for extra in ((), ("--apply", "--expect-sha", tip)):
                 with self.subTest(target=target, extra=extra):
                     self.fail_with("SYMLINK ABORT", "preview", "--branch", f"feat/{name}", *extra)
                     self.assertFalse(os.path.lexists(self.local / "lnk"))
@@ -89,7 +94,7 @@ class TestP01SymlinkSafety(DualRemoteCase):
         except OSError:
             (self.local / "x.ignored_local").write_text("mine", encoding="utf-8")
         push_remote(self.github_bare, "feat/col", {"x.ignored_local": "remote\n"})
-        self.fail_with("COLLISION ABORT", "preview", "--branch", "feat/col", "--apply")
+        self.fail_with("COLLISION ABORT", *preview_apply(self, "feat/col"))
         self.assertTrue(os.path.lexists(self.local / "x.ignored_local"))
 
 
@@ -100,7 +105,7 @@ class TestP02LiteralPaths(DualRemoteCase):
         if os.name != "nt":  # '*' and '?' are not valid in Windows file names
             changes.update({"*": "star\n", "?env": "q\n"})
         push_remote(self.github_bare, "feat/glob", changes)
-        out = self.ok("preview", "--branch", "feat/glob", "--apply")
+        out = self.ok(*preview_apply(self, "feat/glob"))
         self.assertIn("[SKIP] .env", out)
         self.assertFalse((self.local / ".env").exists())
         self.assertEqual((self.local / "[.]env").read_text(encoding="utf-8"), "decoy\n")
@@ -120,11 +125,12 @@ class TestP02LiteralPaths(DualRemoteCase):
         self.assertIn("p/d.tsx", mirror)
 
     def test_unusual_names_round_trip(self) -> None:
-        names = ["-leading dash.txt", "空 格/中文 名.txt", "quote'name.txt", ":(top)magic.txt" if os.name != "nt" else "(top)magic.txt"]
+        # ':' is refused since v1.1.0 (drive prefix / NTFS stream); pathspec magic is still covered by '(top)'.
+        names = ["-leading dash.txt", "空 格/中文 名.txt", "quote'name.txt", "(top)magic.txt"]
         if os.name != "nt":
             names += ["tab\tname.txt", "new\nline.txt", 'double"quote.txt']
         push_remote(self.github_bare, "feat/names", {n: f"{i}\n" for i, n in enumerate(names)})
-        self.ok("preview", "--branch", "feat/names", "--apply")
+        self.ok(*preview_apply(self, "feat/names"))
         for i, name in enumerate(names):
             self.assertEqual((self.local / name).read_text(encoding="utf-8"), f"{i}\n")
         self.ok("discard")
@@ -136,7 +142,7 @@ class TestP02LiteralPaths(DualRemoteCase):
     def test_large_change_set_does_not_depend_on_command_line_length(self) -> None:
         changes = {f"generated/{'d' * 60}/{i:04d}_{'n' * 60}.txt": f"{i}\n" for i in range(600)}
         push_remote(self.github_bare, "feat/large", changes)
-        self.ok("preview", "--branch", "feat/large", "--apply")
+        self.ok(*preview_apply(self, "feat/large"))
         self.ok("discard")
         self.assertEqual(self.porcelain(), "")
         self.assertFalse((self.local / "generated").exists())
@@ -177,7 +183,7 @@ class TestP03ContentScan(DualRemoteCase):
                 self.assert_blocked({"app.py": f"print('v2')\n{SECRET_LINE}\n"})
                 # The same settings must not break applying patches either.
                 push_remote(self.github_bare, "feat/cfg", {"app.py": f"print('{key}')\n"})
-                self.ok("preview", "--branch", "feat/cfg", "--apply")
+                self.ok(*preview_apply(self, "feat/cfg"))
                 self.assertIn(key, (self.local / "app.py").read_text(encoding="utf-8"))
                 self.ok("discard")
                 git(self.local, "config", "--unset", key)
