@@ -365,8 +365,8 @@ class TestPortableNames(V110Case):
                 self.assertEqual(sync_mirror._decode_git_path(good.encode()), good)
 
     def test_reserved_name_from_remote_is_refused_before_touching_disk(self) -> None:
-        tip = push_remote(self.github_bare, "feat/nul", {"docs/NUL.txt": "x\n", "ok.txt": "y\n"})
-        self.fail_with("UNSUPPORTED PATH", "preview", "--branch", "feat/nul", "--apply", "--expect-sha", tip)
+        tip = push_remote(self.github_bare, "feat/reserved", {"docs/NUL.txt": "x\n", "ok.txt": "y\n"})
+        self.fail_with("UNSUPPORTED PATH", "preview", "--branch", "feat/reserved", "--apply", "--expect-sha", tip)
         self.assertFalse((self.local / "ok.txt").exists())
         self.assertFalse(self.preview_file.exists())
 
