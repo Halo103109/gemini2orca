@@ -1,0 +1,43 @@
+{
+  "name": "gemini2orca",
+  "version": "1.1.0",
+  "description": "Pair a remote Orca coding agent with local real-environment verification: sanitized feature-branch dispatch, bounded waits, transactional preview with diff review, SHA-bound approval, safe single-repo pull and sanitized dual-remote mirror sync. Pure Python 3 standard library, Windows / macOS / Linux.",
+  "author": {
+    "name": "Halo103109",
+    "url": "https://github.com/Halo103109"
+  },
+  "homepage": "https://github.com/Halo103109/gemini2orca",
+  "repository": "https://github.com/Halo103109/gemini2orca",
+  "license": "MIT",
+  "keywords": [
+    "orca",
+    "remote-agent",
+    "verification",
+    "code-review",
+    "git",
+    "mirror-sync",
+    "sanitization",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Gemini2Orca",
+    "shortDescription": "Remote Orca coding, local real-environment verification",
+    "longDescription": "Gemini2Orca lets a remote Orca agent write code on a feature branch while your local machine stays the verifier. It sanitizes every task before dispatch, waits with bounded commands, previews the feature branch transactionally after you review the full diff, runs offline tests plus live service and browser checks, and approves the merge only for the exact commit you verified. Single GitHub repositories pull with a collision-checked fast-forward; dual-remote projects sync through a sanitized mirror. Skills: orca-loop (full loop), handoff-orca, verify-live and sync-mirror.",
+    "developerName": "Halo103109",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/Halo103109/gemini2orca",
+    "defaultPrompt": [
+      "Use gemini2orca to check whether this machine is ready to work with remote Orca.",
+      "Use orca-loop: send a sanitized task to remote Orca, then verify its branch here before approving.",
+      "Use verify-live to review and test the remote Orca feature branch in this local environment."
+    ],
+    "logo": "./assets/logo.svg",
+    "composerIcon": "./assets/logo.svg"
+  }
+}

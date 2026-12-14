@@ -44,6 +44,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from common import (  # noqa: E402
+    CONFIG_ENV_VAR,
     PREVIEW_FILE_NAME,
     ConfigError,
     Gemini2OrcaError,
@@ -52,10 +53,10 @@ from common import (  # noqa: E402
     RepoContext,
     RepoLock,
     SecurityError,
+    SyncTargets,
     assert_single_verifiable_push_target,
     atomic_write_json,
     configure_stdio_utf8,
-    discover_mirror_remote,
     ensure_trusted_python,
     get_current_branch,
     get_head_sha,
@@ -66,6 +67,7 @@ from common import (  # noqa: E402
     read_preview_state,
     redact_diagnostics,
     resolve_repo_context,
+    resolve_sync_targets,
     run_git,
     safe_display,
     strip_url_credentials,
@@ -1038,6 +1040,14 @@ def _print_leftovers(leftovers: list[str]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _global_config_hint(cfg: LoadedConfig) -> str:
+    """Where the global config is read from, phrased like `common.resolve_global_config_path()` decides it."""
+    return (
+        f"{cfg.global_path} [{cfg.global_source}]; lookup order: ${CONFIG_ENV_VAR} > "
+        "~/.config/gemini2orca/config.local.json > ~/.gemini/config/gemini2orca.local.json (legacy)"
+    )
+
+
 class RemoteBranchMissing(GitError):
     """The remote answered and does not have the branch (as opposed to being unreachable)."""
 
@@ -1079,45 +1089,29 @@ class SyncContext:
             return
 
         existing_state = read_json_record(self.state_file, "sync state") or {}
-        preferred_remote = _pick_first(
-            getattr(args, "mirror_remote", ""),
-            getattr(args, "github_remote", ""),
-            self.cfg.merged.get("mirror_remote"),
-            self.cfg.merged.get("github_remote"),
-            existing_state.get("github_remote"),
+        # One resolver for both scripts (V11-06): orca_handoff.py dispatches against exactly the base branch
+        # that `preview`/`pull`/`push` use. A remote recorded in the sync state that no longer exists is an
+        # error here (strict), because the stored anchors belong to that remote's history.
+        self.targets: SyncTargets = resolve_sync_targets(
+            self.repo,
+            self.cfg,
+            cli_remote=_pick_first(getattr(args, "mirror_remote", ""), getattr(args, "github_remote", "")),
+            cli_local_branch=_pick_first(getattr(args, "local_branch", ""), getattr(args, "gitlab_branch", "")),
+            cli_base_branch=_pick_first(getattr(args, "mirror_base_branch", ""), getattr(args, "github_branch", "")),
+            current_branch=self.current_branch,
+            state=existing_state,
+            strict_state_remote=True,
         )
-        self.mirror = discover_mirror_remote(self.repo.repo_root, preferred_remote)
+        self.mirror = self.targets.mirror
         if not self.mirror.get("remote"):
             avail = self.mirror.get("available", "")
             raise ConfigError(
                 f"Cannot unambiguously determine mirror remote (mode={self.mirror.get('mode')}, available={avail}). "
-                f"Pass --mirror-remote or set 'mirror_remote' in {self.cfg.project_path}."
+                f"Pass --mirror-remote, or set 'mirror_remote' in the project config ({self.cfg.project_path}) or "
+                f"the global config ({_global_config_hint(self.cfg)})."
             )
-
-        self.local_branch = validate_branch_name(
-            _pick_first(
-                getattr(args, "local_branch", ""),
-                getattr(args, "gitlab_branch", ""),
-                self.cfg.merged.get("local_branch"),
-                self.cfg.merged.get("base_branch"),
-                existing_state.get("gitlab_branch"),
-                "" if self.current_branch == "HEAD" else self.current_branch,
-                "main",
-            ),
-            "local_branch",
-        )
-        self.mirror_base_branch = validate_branch_name(
-            _pick_first(
-                getattr(args, "mirror_base_branch", ""),
-                getattr(args, "github_branch", ""),
-                self.cfg.merged.get("mirror_base_branch"),
-                self.cfg.merged.get("github_branch"),
-                self.cfg.merged.get("base_branch"),
-                existing_state.get("github_branch"),
-                self.local_branch,
-            ),
-            "mirror_base_branch",
-        )
+        self.local_branch = self.targets.local_branch
+        self.mirror_base_branch = self.targets.mirror_base_branch
         # Unknown keys written by other versions are preserved.
         self.state: dict[str, Any] = {
             **existing_state,
@@ -1168,7 +1162,9 @@ class SyncContext:
             raise ConfigError(
                 f"This command requires dual-remote sanitized mirror mode (current mode: {self.mirror.get('mode')}, "
                 f"remote: {self.mirror.get('remote')}). For single-remote GitHub repos, use "
-                "`sync_mirror.py preview` / `discard` for feature-branch verification and standard `git pull` / `git push`."
+                "`sync_mirror.py review --branch` / `preview` / `discard` to verify feature branches, and "
+                "`sync_mirror.py review --pull` then `sync_mirror.py pull --apply --expect-sha <PULL_TIP_SHA>` "
+                "(collision-checked fast-forward) instead of a plain `git pull`."
             )
         assert_single_verifiable_push_target(self.mirror)
 
@@ -2168,7 +2164,7 @@ def _preview(ctx: SyncContext, args: argparse.Namespace) -> int:
     ack = " --ack-skipped" if change.skipped else ""
     print(f"  3. Pass -> `orca_handoff.py approve --session <id> --from-preview{ack} --message-file <evidence.md>`")
     print("     Fail -> `sync_mirror.py discard` then `orca_handoff.py reply --session <id> --message-file <report.md>`")
-    print("  4. Always run `sync_mirror.py discard` before final `pull --apply` / `git pull`.")
+    print("  4. Always run `sync_mirror.py discard` before the final `review --pull` -> `pull --apply --expect-sha <PULL_TIP_SHA>`.")
     return 0
 
 
