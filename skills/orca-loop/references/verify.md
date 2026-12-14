@@ -27,5 +27,5 @@
 ## 验收判定与安全清理
 
 - **清理红线**：撤销本地预览一律执行 `<g2o> discard`，**严禁 `git clean -fdx`**。若试跑期间修改了补丁涉及的文件，`discard` 默认拒绝覆盖并列出路径；确认后用 `<g2o> discard --force`（先备份再还原，加 `--backup` 备份全部补丁文件）。
-- **验收通过**：在原仓库目录执行 `<g2o> land --from-preview --message-file <F> [--delete-branch] [--notify-session <ID>]` 直接快进推送已验收提交（受保护分支则按提示执行 `gh pr create`），再 `<g2o> discard` 并按需拉齐基准分支。
+- **验收通过**：在原仓库目录执行 `<g2o> land --from-preview --message-file <F> [--delete-branch] [--notify-session <ID>]`——它会自动清理预览并快进推送已验收提交（受保护分支则按提示执行 `gh pr create`）；单仓模式会自动对齐本地 `HEAD`，双远端模式随后按 `mirror.md` 执行 `mirror pull` 回合内部仓。
 - **验收不通过**：绝不落地；先 `<g2o> discard`，再用 `<g2o> reply --session <ID> --message-file <F>` 发回脱敏复测报告继续修复。

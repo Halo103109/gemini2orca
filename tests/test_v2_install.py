@@ -109,7 +109,7 @@ class TestInstaller(unittest.TestCase):
         env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home)}
         r = subprocess.run(
             [sys.executable, "-I", "-B", str(ROOT / "install.py"), "--host", "all"],
-            env=env, capture_output=True, text=True, check=False,
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for rel in install.HOSTS.values():

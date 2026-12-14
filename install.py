@@ -20,7 +20,7 @@ def _is_link(p: Path) -> bool:
 
 def _link_dir(src: Path, dst: Path) -> None:
     if sys.platform != "win32": return os.symlink(src, dst, target_is_directory=True)
-    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src)], capture_output=True, text=True)
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src)], capture_output=True, text=True, errors="replace")
     if r.returncode != 0: raise OSError(r.stderr.strip() or r.stdout.strip() or "mklink /J failed")
 
 
@@ -51,15 +51,12 @@ def _targets(host: str, home: Path) -> tuple[list[tuple[str, Path]], bool]:
     paths = {k: home / rel for k, rel in HOSTS.items()}
     native_ag = (home / ".gemini/config/plugins/gemini2orca").exists()
     if host != "auto":
-        if host == "antigravity" and native_ag:
-            print("[note] Native Antigravity plugin exists; installing skill as requested.")
+        if host == "antigravity" and native_ag: print("[note] Native Antigravity plugin exists; installing skill as requested.")
         return (list(paths.items()) if host == "all" else [(host, paths[host])]), native_ag
     probes = (("codex", (".codex", ".agents")), ("claude", (".claude",)), ("antigravity", (".gemini",)), ("cursor", (".cursor",)))
     chosen = [(n, paths[n]) for n, ds in probes if any((home / d).exists() for d in ds) and not (n == "antigravity" and native_ag)]
-    if native_ag and (home / ".gemini").exists():
-        print("[note] Native Antigravity plugin present; skipping duplicate skill registration.")
-    if {"codex", "cursor"} <= {h for h, _ in chosen}:
-        print("[note] Modern Cursor also discovers ~/.agents/skills; installing ~/.cursor/skills/orca-loop too.")
+    if native_ag and (home / ".gemini").exists(): print("[note] Native Antigravity plugin present; skipping duplicate skill registration.")
+    if {"codex", "cursor"} <= {h for h, _ in chosen}: print("[note] Modern Cursor also discovers ~/.agents/skills; installing ~/.cursor/skills/orca-loop too.")
     if not chosen and not native_ag:
         print("[note] No host detected; defaulting to codex (~/.agents/skills/orca-loop).")
         chosen = [("codex", paths["codex"])]
@@ -98,6 +95,8 @@ def _apply(name: str, dst: Path, args: argparse.Namespace) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for s in (sys.stdout, sys.stderr):
+        if hasattr(s, "reconfigure"): s.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="Install gemini2orca orca-loop skill for AI coding hosts.")
     ap.add_argument("--host", choices=("auto", "antigravity", "codex", "claude", "cursor", "all"), default="auto")
     for f in ("--copy", "--check", "--uninstall"): ap.add_argument(f, action="store_true")
