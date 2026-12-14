@@ -1107,14 +1107,19 @@ def _build_worktree_argv(
     return argv
 
 
+def _issue_reservation(ctx: HandoffContext, issue_num: str) -> tuple[str, str]:
+    """The Issue number and URL to size the prompt with: the real ones, or worst-case placeholders before creation."""
+    reserve = issue_num or _ISSUE_NUMBER_RESERVE
+    return reserve, f"https://github.com/{ctx.github_repo or 'owner/repo'}/issues/{reserve}"
+
+
 def _assert_command_line_budget(
     ctx: HandoffContext, args: argparse.Namespace, title: str, body: str, issue_num: str, wt_name: str
 ) -> None:
     """On Windows, prove the launch fits on one command line *with* the final Issue number and URL."""
     if sys.platform != "win32" or args.issue_only:
         return
-    reserve = issue_num or _ISSUE_NUMBER_RESERVE
-    url = f"https://github.com/{ctx.github_repo or 'owner/repo'}/issues/{reserve}"
+    reserve, url = _issue_reservation(ctx, issue_num)
     name = wt_name if (args.name or issue_num) else f"fix-issue-{reserve}-{make_slug(title)}"
     prompt = _build_dispatch_prompt(ctx, title, body, reserve, url)
     length = _windows_command_line_length(_build_worktree_argv(ctx, args, name, prompt, reserve))
@@ -1218,8 +1223,14 @@ def cmd_dispatch(ctx: HandoffContext, args: argparse.Namespace) -> int:
     issue_url = f"https://github.com/{ctx.github_repo}/issues/{issue_num}" if (issue_num and ctx.github_repo) else ""
 
     # Gate 3: sanitize the assembled prompt and reserve room for the final Issue number before touching GitHub.
+    # When the Issue is still to be created, size the prompt with a worst-case number and URL, so a body that only
+    # fits without them fails here instead of after the Issue exists.
     prelim_prompt = _build_dispatch_prompt(ctx, title, body, issue_num, issue_url)
     ctx.check_text_safe(prelim_prompt, "FullPrompt")
+    if not args.no_issue and not issue_num and not args.issue_only:
+        reserve_num, reserve_url = _issue_reservation(ctx, "")
+        reserved_prompt = _build_dispatch_prompt(ctx, title, body, reserve_num, reserve_url)
+        ctx.check_text_safe(reserved_prompt, "FullPrompt (with room for the new Issue number and URL)")
     _assert_command_line_budget(ctx, args, title, body, issue_num, wt_name)
 
     issue_created = False

@@ -47,6 +47,43 @@ def write_text(path: Path, text: str) -> None:
         fh.write(text)
 
 
+def mktree_commit(repo: Path, parent: str, files: dict[str, str]) -> str:
+    """Commit `files` on top of `parent` with `git mktree -z`, never through an index.
+
+    Git for Windows' default core.protectNTFS makes `update-index` silently drop names such as one with a newline;
+    mktree writes them as-is on every platform.
+    """
+
+    def build(base: str | None, tree: dict) -> str:
+        entries: dict[bytes, bytes] = {}
+        if base:
+            for rec in git(repo, "ls-tree", "-z", base).stdout.split(b"\x00"):
+                if rec:
+                    meta, _, name = rec.partition(b"\t")
+                    entries[name] = meta
+        for name, value in tree.items():
+            raw = name.encode("utf-8")
+            if isinstance(value, dict):
+                old = entries.get(raw, b"").split()
+                sub_base = old[2].decode() if len(old) == 3 and old[1] == b"tree" else None
+                entries[raw] = b"040000 tree " + build(sub_base, value).encode()
+            else:
+                oid = git(repo, "hash-object", "-w", "--stdin", input_bytes=value.encode("utf-8")).stdout.strip()
+                entries[raw] = b"100644 blob " + oid
+        data = b"".join(meta + b"\t" + name + b"\x00" for name, meta in entries.items())
+        return git_out(repo, "mktree", "-z", input_bytes=data)
+
+    nested: dict = {}
+    for path, content in files.items():
+        *dirs, leaf = path.split("/")
+        node = nested
+        for d in dirs:
+            node = node.setdefault(d, {})
+        node[leaf] = content
+    tree = build(git_out(repo, "rev-parse", f"{parent}^{{tree}}"), nested)
+    return git_out(repo, "commit-tree", tree, "-p", parent, "-m", "mktree change")
+
+
 def rules_of(findings) -> set[str]:
     return {f.rule_id for f in findings}
 
@@ -821,17 +858,47 @@ class TestDispatchV110(Handoff):
 
     def test_recovery_after_issue_covers_steps_before_launch(self) -> None:
         real = orca_handoff._build_worktree_argv
-        with mock.patch.object(orca_handoff, "_build_worktree_argv", side_effect=[Gemini2OrcaError("boom"), real]):
+
+        def fail_once_the_issue_exists(ctx, args, wt_name, prompt, issue_num):
+            # On Windows the command-line budget check builds the argv before the Issue (with the reserved number);
+            # only the launch itself, which carries the real Issue number, should fail.
+            if issue_num == "7":
+                raise Gemini2OrcaError("boom")
+            return real(ctx, args, wt_name, prompt, issue_num)
+
+        with mock.patch.object(orca_handoff, "_build_worktree_argv", side_effect=fail_once_the_issue_exists) as built:
             rc, _, err = self.dispatch()
+        self.assertNotEqual(self.tools.find("gh", "issue", "create"), [])
+        self.assertEqual([c.args[4] for c in built.call_args_list][-1], "7")
         self.assertEqual(rc, 1)
         self.assertIn("Issue #7 already exists", err)
         line = next(x for x in err.splitlines() if "orca_handoff.py" in x and " dispatch " in x)
-        self.assertIn("python3 -I" if os.name != "nt" else "py -3 -I", line.replace("'", ""))
+        self.assertIn("py -3 -I" if sys.platform == "win32" else "python3 -I", line.replace("'", ""))
         self.assertIn("--issue 7", line)
         self.assertIn("--body-file=", line)
         self.assertNotIn("--retry-launch", line)
         body_file = Path(line.split("--body-file=")[1].split()[0].strip("'\""))
         self.assertEqual(body_file.read_text(encoding="utf-8"), "Steps")
+
+    def test_prompt_limit_reserves_room_for_the_issue_before_creating_it(self) -> None:
+        rc, out, err = self.dispatch("--no-issue", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        overhead = int(out.split("Prompt      : ")[1].split(" chars")[0]) - len("Steps")
+        words = "word " * ((orca_handoff.MAX_OUTBOUND_TEXT_LEN - overhead) // 5 + 1)
+        body = words[: orca_handoff.MAX_OUTBOUND_TEXT_LEN - overhead - 1] + "z"  # prompt is exactly at the limit
+        self.assertEqual(len(body), orca_handoff.MAX_OUTBOUND_TEXT_LEN - overhead)
+        with self.subTest("fits without an Issue"):
+            rc, out, err = self.cli("dispatch", "--title", "Fix bug", "--body", body, "--no-issue", "--dry-run")
+            self.assertEqual(rc, 0, err)
+            self.assertIn(f"Prompt      : {orca_handoff.MAX_OUTBOUND_TEXT_LEN} chars", out)
+        self.tools.calls.clear()
+        with mock.patch.object(orca_handoff.sys, "platform", "linux"):
+            rc, _, err = self.cli("dispatch", "--title", "Fix bug", "--body", body)
+        self.assertEqual(rc, 1)
+        self.assertIn("room for the new Issue number", err)
+        self.assertIn("exceeds safe outbound limit", err)
+        self.assertNotIn("Issue #", err)
+        self.assert_nothing_created()
 
     def test_windows_command_line_budget_is_checked_before_the_issue(self) -> None:
         body = "x " + "\U0001F600" * 16_000  # under the character limit, over the UTF-16 command-line limit
@@ -869,9 +936,12 @@ class TestApproveV110(Handoff):
         self.assertEqual(len(self.tools.find("orca", "agent", "send")), 2)
 
     def test_explicit_base_sha_recomputes_skipped_paths(self) -> None:
-        feature = plumb_commit(
+        feature = mktree_commit(
             self.repo, self.head, {"src/ok.py": "x = 1\n", ".env.prod": "A=1\n", "secrets/new\nline.txt": "s\n"}
         )
+        names = git(self.repo, "ls-tree", "-r", "-z", "--name-only", feature).stdout.split(b"\x00")
+        self.assertIn(b"secrets/new\nline.txt", names)  # really in the tree on every platform
+        self.assertIn(b"a.txt", names)
         rc, _, err = self.approve("--verified-sha", feature, "--base-sha", self.head)
         self.assertEqual(rc, 1)
         self.assertIn("2 protected path(s)", err)
