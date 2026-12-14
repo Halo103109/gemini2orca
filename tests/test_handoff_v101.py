@@ -76,6 +76,9 @@ class HandoffCase(unittest.TestCase):
             mock.patch.object(orca_handoff, "resolve_gh_exe", return_value="gh"),
             mock.patch.object(orca_handoff, "run_cmd", side_effect=self.tools),
             mock.patch.object(orca_handoff, "gitleaks_status", return_value={"exe": "", "version": ""}),
+            # The base-branch check runs `git ls-remote` against GitHub; tests never touch the network.
+            mock.patch.object(orca_handoff, "ls_remote_branch", return_value="a" * 40),
+            mock.patch.object(orca_handoff, "is_python_isolated", return_value=True),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
