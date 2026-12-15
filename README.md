@@ -1,6 +1,6 @@
 # Gemini2Orca
 
-`Gemini2Orca` 把**远程 Orca 编码代理**和**本地真实环境验收**接在一起：远程代理只在特性分支写代码、跑离线单测，本地审完整 Diff、在真实服务与浏览器里验证后，只把验过的那个提交快进落地。它是一个零第三方依赖的 Python 标准库 CLI（`g2o`）加一个通用 Agent Skill（`orca-loop`），可装进 Antigravity、OpenAI Codex、Claude Code、Cursor 等宿主，Windows / macOS / Linux 通用。
+`Gemini2Orca` 把**远程 Orca 编码代理**和**本地真实环境验收**接在一起：远程代理只在特性分支写代码、跑离线单测，本地审完整 Diff、在真实服务与浏览器里验证后，只把验过的那个提交快进落地。它是一个零第三方依赖的 Python 标准库 CLI（`g2o`）加一个通用 Agent Skill（`orca-loop`），支持 Antigravity、OpenAI Codex、Claude Code、Cursor 等常见 AI 编程工具，Windows / macOS / Linux 通用。
 
 > 先读 [项目定位与路线图（ROADMAP.md）](ROADMAP.md) 了解边界与威胁模型；从 v1 升级请看 [v1 → v2 迁移指南](docs/migration.md)。
 
@@ -67,7 +67,7 @@ sequenceDiagram
 
 ### 环境准备
 
-- **Python 3.10+**（宿主机自带即可，只用标准库，零第三方 Python 包；Windows 推荐 `py` 启动器）
+- **Python 3.10+**（本机自带即可，只用标准库，零第三方 Python 包；Windows 推荐 `py` 启动器）
 - **Git 2.31+**
 - **Orca Desktop**：已安装、登录并配对好远程环境
 - **`gitleaks` v8**（8.19+）：默认外发扫描必需；本地只读诊断、审查、预览与 `discard` 不需要。安装：macOS `brew install gitleaks`，Windows `winget install --id Gitleaks.Gitleaks -e`，Linux 从 [gitleaks Releases](https://github.com/gitleaks/gitleaks/releases) 下载校验。离线环境可在全局配置里用 `gitleaks_bin` 指定本地文件路径；确认无涉密信息的项目也可显式设 `"secret_scan": false`
@@ -78,12 +78,12 @@ sequenceDiagram
 在你的 AI 编程助手里打开任意项目，直接发送下面这段话：
 
 ```text
-请按 https://github.com/Halo103109/gemini2orca 的 README 把 gemini2orca 克隆到本机，并在仓库根目录用 python3 -I -B install.py --host auto（Windows 用 py -3 -I -B）安装到当前宿主。装好后用 orca-loop 技能运行 doctor；如果提示缺少 gitleaks，先给我选项决定是用包管理器安装、指定本地离线路径，还是关闭该项目的敏感信息过滤。
+请按 https://github.com/Halo103109/gemini2orca 的 README 把 gemini2orca 克隆到本机，并在仓库根目录用 python3 -I -B install.py --host auto（Windows 用 py -3 -I -B）安装到本机已装的 AI 编程工具。装好后用 orca-loop 技能运行 doctor；如果提示缺少 gitleaks，先给我选项决定是用包管理器安装、指定本地离线路径，还是关闭该项目的敏感信息过滤。
 ```
 
 ### 方式二：手动安装
 
-把仓库克隆到任意位置，在仓库根目录运行标准库安装器（自动探测本机宿主，默认创建软链接 / Windows 目录联接，失败时回退为受管复制）：
+把仓库克隆到任意位置，在仓库根目录运行标准库安装器（自动探测本机已装的 AI 编程工具，默认创建软链接 / Windows 目录联接，失败时回退为受管复制）：
 
 ```bash
 git clone https://github.com/Halo103109/gemini2orca.git
@@ -92,14 +92,16 @@ python3 -I -B install.py --host auto     # Windows: py -3 -I -B install.py --hos
 python3 -I -B install.py --check         # 检查安装状态；卸载用 --uninstall，强制复制用 --copy
 ```
 
-| 宿主 | 推荐方式 | 技能位置 / 说明 |
+| AI 编程工具 | 推荐方式 | 技能位置 / 说明 |
 | --- | --- | --- |
 | Antigravity | `agy plugin install https://github.com/Halo103109/gemini2orca` | 原生插件，自动加载 `rules/AGENTS.md`；也可 `install.py --host antigravity` 装到 `~/.gemini/config/skills/orca-loop` |
 | OpenAI Codex | `install.py --host codex` | `~/.agents/skills/orca-loop`；也可按 `.codex-plugin/plugin.json` 作为 Codex 插件登记 |
 | Claude Code | `/plugin marketplace add Halo103109/gemini2orca` 后 `/plugin install gemini2orca@gemini2orca` | 或 `install.py --host claude` 装到 `~/.claude/skills/orca-loop` |
 | Cursor | `install.py --host cursor` | `~/.cursor/skills/orca-loop` |
 
-装好后重启宿主（或新开会话）让它重新加载技能；以后更新插件，在克隆目录执行 `git pull` 即可（软链接安装无需重装）。
+装好后重启对应的 AI 工具（或新开会话）让它重新加载技能；以后更新插件，在克隆目录执行 `git pull` 即可（软链接安装无需重装）。
+
+> **电脑上同时装了多个 AI 编程工具（例如 Antigravity + Codex）？**直接跑上面的 `install.py --host auto` 会自动识别并**一次性全部装好**。如果之前只用了某一个工具自带的安装命令（例如只在 Antigravity 里跑了 `agy plugin install`），插件只会在那个工具里生效；想让其他工具也一起用上，进安装目录再补跑一次 `install.py --host auto` 即可（它会自动跳过已装原生插件的工具，不会重复注册）。
 
 ### 运行 `doctor` 检查环境
 

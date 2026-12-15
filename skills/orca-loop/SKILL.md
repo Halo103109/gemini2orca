@@ -12,7 +12,7 @@ description: >-
 
 # Gemini2Orca 远程开发 · 本地验收（orca-loop）
 
-远程 Orca 代理只在特性分支写代码和跑离线单测；本机审完整 Diff、在真实环境验证，只把验过的那个提交快进落地。适用于 Antigravity、OpenAI Codex、Claude Code、Cursor 等支持 Agent Skills 的宿主。
+远程 Orca 代理只在特性分支写代码和跑离线单测；本机审完整 Diff、在真实环境验证，只把验过的那个提交快进落地。适用于 Antigravity、OpenAI Codex、Claude Code、Cursor 等支持 Agent Skills 的 AI 编程工具。
 
 ## 我想做什么 → 入口命令与停止点
 
@@ -29,7 +29,7 @@ description: >-
 
 ## 脚本入口
 
-`<g2o>` 表示用宿主机受信任的 Python 运行本技能自带的脚本：
+`<g2o>` 表示用本机受信任的系统 Python 运行本技能自带的脚本：
 
 - macOS / Linux：`python3 -I -B "<本技能目录>/scripts/g2o.py"`
 - Windows：`py -3 -I -B "<本技能目录>\scripts\g2o.py"`
@@ -38,7 +38,7 @@ description: >-
 
 ## 5 条核心红线（全程有效）
 
-1. **只用受信任的宿主机 Python**：一律 `python3 -I -B`（Windows `py -3 -I -B`）运行 `<本技能目录>/scripts/g2o.py`，严禁用目标仓库的 `.venv` 等解释器。
+1. **只用受信任的系统 Python**：一律 `python3 -I -B`（Windows `py -3 -I -B`）运行 `<本技能目录>/scripts/g2o.py`，严禁用目标仓库的 `.venv` 等解释器。
 2. **外发必经 `g2o`，远程只走特性分支**：默认开启敏感信息过滤（`secret_scan: true`，fail-closed，`gitleaks` v8 + 私网地址 / 敏感路径），缺 `gitleaks` 或命中即中止；**仅当用户显式确认无涉密信息**才可写入 `"secret_scan": false`。远程 Orca 只能在特性分支提交，严禁合并或改写基准分支。
 3. **先审完整 Diff，再应用，撤销只走 `discard`**：先 `<g2o> review --branch <FEAT>` 审完整 Diff（重点看 `[HIGH-RISK]`），再 `<g2o> preview --branch <FEAT> --apply --expect-base <B> --expect-sha <F>`；撤销一律 `<g2o> discard`，**严禁 `git clean -fdx`**。
 4. **只落地本地验过的那个提交**：验收通过才 `<g2o> land --from-preview --message-file <F>`；未通过绝不落地，最多连续打回 3 轮，超限交由用户决定。
@@ -50,7 +50,7 @@ description: >-
 
 1. `<g2o> doctor`（需要“全部就绪才继续”时用 `<g2o> doctor --strict`）：确认 Python 以 `-I` 启动、Git 2.31+、`gitleaks` v8（或 `secret_scan` 开关状态）、生效配置、仓库模式（`single_github` / `dual_remote`）、远端与基准分支及其来源、Orca 环境与目标仓。
 2. **缺少 `gitleaks` 或已关闭过滤时的交互引导**：
-   - `doctor` 或外发命令提示缺 `gitleaks` 时，用宿主原生交互选项（如 `ask_question` 或清晰 1/2/3 选项）请用户选择：① 用包管理器（`winget` / `brew`）安装 `gitleaks`（推荐）；② 指定本机已有的离线 `gitleaks` 路径（写入全局配置 `gitleaks_bin`）；③ 确认项目无涉密信息，显式关闭过滤（写入项目或全局配置 `"secret_scan": false`）。
+   - `doctor` 或外发命令提示缺 `gitleaks` 时，用当前工具的原生交互选项（如 `ask_question` 或清晰 1/2/3 选项）请用户选择：① 用包管理器（`winget` / `brew`）安装 `gitleaks`（推荐）；② 指定本机已有的离线 `gitleaks` 路径（写入全局配置 `gitleaks_bin`）；③ 确认项目无涉密信息，显式关闭过滤（写入项目或全局配置 `"secret_scan": false`）。
    - `secret_scan` 已关闭且 `warn_scan_disabled` 为 `true` 出现黄色提醒时，如实向用户转达提醒并附带**「不再提示」**选项；用户勾选或确认不再提示后，将 `"warn_scan_disabled": false` 写入对应配置，此后不再显示。
 3. `<g2o> status`：查看当前预览、未完成的镜像拉取与 Orca 工作区；同一远程环境同时活跃任务建议不超过 2 个。
 4. 基准分支落后时先按阶段 6 拉齐，再派单。
@@ -66,7 +66,7 @@ description: >-
    ```
    记录输出的 `SESSION_ID=`、`BRANCH=`、`REQUEST_ID=`。启动失败时按报错提示先 `orca worktree ps` 核对，**不要盲目重新派单**；提示启动了 terminal 代理时，`wait` / `read` / `reply` 无法送达，改在 Orca 中继续或换支持 chat 的 `--agent` 重派。
 
-## 阶段 2：有界等待（宿主自适应）
+## 阶段 2：有界等待（按工具自适应）
 
 **严禁无上限的 `sleep` 循环或高频轮询。**
 
@@ -75,7 +75,7 @@ description: >-
   ```text
   <g2o> wait --request-id <REQUEST_ID> --timeout 120 --max-timeout 600
   ```
-  退出码 `0` 已结束、`2` 仍在运行（可再次 `wait`）、`1` 查询失败；宿主支持 `/loop` 时也可每 2～3 分钟检查一次。
+  退出码 `0` 已结束、`2` 仍在运行（可再次 `wait`）、`1` 查询失败；当前工具支持 `/loop` 时也可每 2～3 分钟检查一次。
 
 每次返回后 `<g2o> read --session <SESSION_ID> --limit 10`。状态不明**不能当作已完成**：必须看到远程汇报已跑通离线单测、推送特性分支并给出完整 HEAD SHA。连续 5 次无进展、累计超过 60 分钟或陷入报错循环时，停止等待并向用户汇报。
 
