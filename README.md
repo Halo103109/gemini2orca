@@ -1,6 +1,8 @@
 # Gemini2Orca
 
-`Gemini2Orca` 把**远程 Orca 编码代理**和**本地真实环境验收**接在一起：远程代理只在特性分支写代码、跑离线单测，本机先审完整代码改动，再在真实服务与浏览器里验证，只把验过的提交合并到主分支。它只靠 Python 标准库运行（零第三方依赖），支持 Antigravity、OpenAI Codex、Claude Code、Cursor 等常见 AI 编程工具，Windows / macOS / Linux 通用。
+`Gemini2Orca` 让**远程 Orca 写代码、本地电脑做真实环境验收**：改完先审再测，验过才合并，外发默认防泄密。
+
+零第三方依赖（Python 标准库），支持 Antigravity、OpenAI Codex、Claude Code、Cursor，Windows / macOS / Linux 通用。
 
 > 想了解详细设计边界可看 [项目定位与路线图（ROADMAP.md）](ROADMAP.md)；从旧版 v1 升级请看 [v1 → v2 迁移指南](docs/migration.md)。
 
@@ -53,7 +55,7 @@ sequenceDiagram
     Local->>Orca: 发回复测报告，在原特性分支继续修复
   else 验收通过
     Local->>Mirror: g2o land 合并已验收的精确 SHA
-    Local-->>Orca: 通知远程：已合并，可结束会话
+    Local-->>Orca: 通知远程已合并，可结束会话
   end
 ```
 
