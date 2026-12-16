@@ -62,8 +62,8 @@ jobs:
     timeout-minutes: 15
     env:
       # Pinned official release and the SHA-256 published in its gitleaks_<version>_checksums.txt.
-      G2O_GITLEAKS_VERSION: "8.30.1"
-      G2O_GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+      ORCA_LOOP_GITLEAKS_VERSION: "8.30.1"
+      ORCA_LOOP_GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,10 +77,10 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/gitleaks"
           mkdir -p "$dir/bin"
-          archive="gitleaks_${G2O_GITLEAKS_VERSION}_linux_x64.tar.gz"
+          archive="gitleaks_${ORCA_LOOP_GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl -fsSL --retry 3 -o "$dir/$archive" \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${G2O_GITLEAKS_VERSION}/${archive}"
-          echo "${G2O_GITLEAKS_SHA256}  $dir/$archive" | sha256sum -c -
+            "https://github.com/gitleaks/gitleaks/releases/download/v${ORCA_LOOP_GITLEAKS_VERSION}/${archive}"
+          echo "${ORCA_LOOP_GITLEAKS_SHA256}  $dir/$archive" | sha256sum -c -
           tar -xzf "$dir/$archive" -C "$dir/bin" gitleaks
           echo "$dir/bin" >> "$GITHUB_PATH"
       - name: Verify gitleaks version
@@ -89,13 +89,13 @@ jobs:
           set -euo pipefail
           actual="$(gitleaks version)"
           echo "gitleaks $actual at $(command -v gitleaks)"
-          if [ "$actual" != "$G2O_GITLEAKS_VERSION" ]; then
-            echo "::error::Expected gitleaks $G2O_GITLEAKS_VERSION, found $actual"
+          if [ "$actual" != "$ORCA_LOOP_GITLEAKS_VERSION" ]; then
+            echo "::error::Expected gitleaks $ORCA_LOOP_GITLEAKS_VERSION, found $actual"
             exit 1
           fi
       - name: Run real gitleaks end-to-end checks
         env:
-          GEMINI2ORCA_EXPECT_GITLEAKS_VERSION: ${{ env.G2O_GITLEAKS_VERSION }}
+          ORCA_LOOP_EXPECT_GITLEAKS_VERSION: ${{ env.ORCA_LOOP_GITLEAKS_VERSION }}
         run: python3 -I -B tests/verify_gitleaks_integration.py
       - name: Check that the checks left no files behind
         if: ${{ always() }}

@@ -15,7 +15,7 @@ from pathlib import Path
 import cfg
 import gitx
 import scan
-from gitx import ConfigError, G2OError, SecurityError
+from gitx import ConfigError, LoopError, SecurityError
 
 LIST_KEYS = ("changed_paths", "created_paths", "deleted_paths")
 
@@ -39,7 +39,7 @@ def classify(repo: gitx.Repo, conf, a: str, b: str, *, strict: bool = True) -> l
         print(f"  {status} {gitx.clean(path)}" + "".join(f" [{flag}]" for flag in flags))
     if strict and problems:
         raise SecurityError(
-            f"{len(problems)} path(s) are blocked, symlinks or submodules, which g2o never applies: "
+            f"{len(problems)} path(s) are blocked, symlinks or submodules, which orca-loop never applies: "
             f"{', '.join(problems[:20])}. Ask Orca to drop them, or handle them by hand."
         )
     return entries
@@ -55,9 +55,9 @@ def _tips(repo: gitx.Repo, targets, feat: str) -> tuple[str, str]:
     base_sha = gitx.fetch(repo, targets.remote, targets.base_branch)
     feat_sha = gitx.fetch(repo, targets.remote, feat)
     if feat_sha == base_sha:
-        raise G2OError(f"'{feat}' has no commits on top of {targets.remote}/{targets.base_branch} ({base_sha}).")
+        raise LoopError(f"'{feat}' has no commits on top of {targets.remote}/{targets.base_branch} ({base_sha}).")
     if not gitx.is_ancestor(repo, base_sha, feat_sha):
-        raise G2OError(
+        raise LoopError(
             f"{targets.remote}/{targets.base_branch} ({base_sha}) is not an ancestor of '{feat}' ({feat_sha}). "
             f"Ask Orca to rebase '{feat}' onto {base_sha} and push again, then review again."
         )
@@ -81,14 +81,14 @@ def review_pull(repo: gitx.Repo, conf, targets, stat: bool) -> int:
     if targets.mode == "dual_remote":
         start = str(cfg.mirror_state(repo).get("anchor") or "")
         if not start:
-            raise G2OError("No mirror anchor yet: see `mirror status`.")
+            raise LoopError("No mirror anchor yet: see `mirror status`.")
         next_args = ("mirror", "pull", "--expect-sha", tip)
     else:
         start = gitx.head(repo)
         next_args = ("pull", "--apply", "--expect-sha", tip)
     if start != tip:
         if not gitx.is_ancestor(repo, start, tip):
-            raise G2OError(f"{start} is not an ancestor of {targets.remote}/{targets.base_branch} ({tip}): no fast-forward is possible.")
+            raise LoopError(f"{start} is not an ancestor of {targets.remote}/{targets.base_branch} ({tip}): no fast-forward is possible.")
         print(f"Incoming changes {start}..{tip}:")
         classify(repo, conf, start, tip, strict=False)
         _print_diff(repo, start, tip, stat)
@@ -107,7 +107,7 @@ def filtered_tree(repo: gitx.Repo, conf, treeish: str) -> tuple[str, dict[str, t
         if not scan.is_blocked_path(path, conf.extra_blocked_paths)
     }
     records = b"".join(f"{mode} {oid}\t".encode() + _encode(path) + b"\0" for path, (mode, oid) in entries.items())
-    with tempfile.TemporaryDirectory(prefix="g2o_idx_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="orca_loop_idx_") as tmp:
         env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
         gitx.git(repo.root, "update-index", "-z", "--index-info", data=records, env=env)
         tree = gitx.out(repo.root, "write-tree", env=env)
@@ -119,10 +119,10 @@ def apply_patch(repo: gitx.Repo, conf, a: str, b: str) -> dict:
     entries = classify(repo, conf, a, b)
     paths = [entry[3] for entry in entries]
     if not paths:
-        raise G2OError(f"Nothing to apply: {a} and {b} have identical trees.")
+        raise LoopError(f"Nothing to apply: {a} and {b} have identical trees.")
     clashes = gitx.overlaps(paths, gitx.local_entries(repo))
     if clashes:
-        raise G2OError(
+        raise LoopError(
             f"Refusing to touch path(s) with local, untracked or ignored content: {', '.join(map(gitx.clean, clashes[:20]))}. "
             "Commit, move or remove them first; nothing was changed."
         )
@@ -183,7 +183,7 @@ def owned_edits(repo: gitx.Repo, record: dict) -> list[str]:
 def revert(repo: gitx.Repo, record: dict, *, force: bool = False, backup: bool = False, label: str = "discard") -> None:
     edited = owned_edits(repo, record)
     if edited and not force:
-        raise G2OError(
+        raise LoopError(
             f"{label} refused: you changed {len(edited)} file(s) the patch owns: {', '.join(map(gitx.clean, edited[:20]))}. "
             "Nothing was touched. Keep your work, or re-run with --force (backs them up first)."
         )
@@ -194,7 +194,7 @@ def revert(repo: gitx.Repo, record: dict, *, force: bool = False, backup: bool =
 
 
 def _backup(repo: gitx.Repo, paths: list[str]) -> Path:
-    folder = repo.git_dir / "g2o-backup"
+    folder = repo.git_dir / "orca-loop-backup"
     folder.mkdir(exist_ok=True)
     dest = Path(tempfile.mkdtemp(dir=folder, prefix=time.strftime("%Y%m%d-%H%M%S-")))
     for rel in paths:
@@ -219,9 +219,9 @@ def load_preview(repo: gitx.Repo) -> dict | None:
 def check_owner(repo: gitx.Repo, state: dict) -> None:
     """The preview belongs to this work tree, branch and HEAD; otherwise nothing is touched."""
     if Path(state.get("repo_root", "")) != repo.root:
-        raise G2OError(f"The preview was recorded for {state.get('repo_root')}, not {repo.root}.")
+        raise LoopError(f"The preview was recorded for {state.get('repo_root')}, not {repo.root}.")
     if gitx.current_branch(repo) != state.get("original_branch") or gitx.head(repo) != state["original_head"]:
-        raise G2OError(
+        raise LoopError(
             f"Branch or HEAD changed since the preview was applied (expected {state.get('original_branch') or 'detached'} "
             f"at {state['original_head']}). Nothing was touched; switch back first."
         )
@@ -243,13 +243,13 @@ def preview(repo: gitx.Repo, conf, targets, args) -> int:
         cfg.refuse_busy(repo)
         base_sha, feat_sha = _tips(repo, targets, feat)
         if (base_sha, feat_sha) != (expect_base, expect_sha):
-            raise G2OError(f"The remote moved since review (base {base_sha}, feature {feat_sha}). Review again.")
+            raise LoopError(f"The remote moved since review (base {base_sha}, feature {feat_sha}). Review again.")
         head = gitx.head(repo)
         if targets.mode == "dual_remote":
             if filtered_tree(repo, conf, head)[0] != gitx.tree_of(repo, base_sha):
-                raise G2OError("Your HEAD (without blocked paths) differs from the base tip; bring the mirror in sync first.")
+                raise LoopError("Your HEAD (without blocked paths) differs from the base tip; bring the mirror in sync first.")
         elif head != base_sha:
-            raise G2OError(f"Local HEAD {head} must equal the base tip {base_sha}; align with `review --pull` and `pull` first.")
+            raise LoopError(f"Local HEAD {head} must equal the base tip {base_sha}; align with `review --pull` and `pull` first.")
         record = apply_patch(repo, conf, base_sha, feat_sha)
         state = {
             "repo_root": str(repo.root), "branch": feat, "original_branch": gitx.current_branch(repo),

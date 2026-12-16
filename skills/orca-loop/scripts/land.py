@@ -13,7 +13,7 @@ import gitx
 import orca
 import preview
 import scan
-from gitx import ConfigError, G2OError
+from gitx import ConfigError, LoopError
 
 
 def _ff_merge(repo: gitx.Repo, sha: str) -> None:
@@ -27,7 +27,7 @@ def land(repo: gitx.Repo, conf, targets, args) -> int:
         raise ConfigError("land needs --from-preview: only the verified preview commit can land.")
     state = preview.load_preview(repo)
     if not state:
-        raise G2OError("No active preview: run `review --branch` and `preview --apply` first.")
+        raise LoopError("No active preview: run `review --branch` and `preview --apply` first.")
     evidence = orca.read_text_file(args.message_file, "--message-file")
     remote, base = targets.remote, targets.base_branch
     base_sha, feat_sha, feat = state["base_sha"], state["feature_sha"], state["branch"]
@@ -40,12 +40,12 @@ def land(repo: gitx.Repo, conf, targets, args) -> int:
     with gitx.lock(repo, "land"):
         preview.check_owner(repo, state)
         if gitx.ls_remote(repo, remote, base) != base_sha:
-            raise G2OError(f"{remote}/{base} is no longer {base_sha}. Discard, review and preview again.")
+            raise LoopError(f"{remote}/{base} is no longer {base_sha}. Discard, review and preview again.")
         if gitx.ls_remote(repo, remote, feat) != feat_sha:
-            raise G2OError(f"{remote}/{feat} is no longer the previewed {feat_sha}. Discard, review and preview again.")
+            raise LoopError(f"{remote}/{feat} is no longer the previewed {feat_sha}. Discard, review and preview again.")
         edited = preview.owned_edits(repo, state)
         if edited:
-            raise G2OError(
+            raise LoopError(
                 f"You edited previewed file(s) {', '.join(map(gitx.clean, edited[:20]))}: the commit that would land "
                 "is not what you are running. Ask Orca to include the change, or `discard`."
             )
@@ -62,9 +62,9 @@ def land(repo: gitx.Repo, conf, targets, args) -> int:
             print("[NEXT] The preview was discarded cleanly. If the branch is protected, open a pull request:\n"
                   f"  gh pr create --head {feat} --base {base} --title \"Land {feat} ({feat_sha[:12]})\" "
                   f"--body-file {args.message_file}", file=sys.stderr)
-            raise G2OError(f"Push of {feat_sha} to {remote}/{base} was rejected; nothing landed.")
+            raise LoopError(f"Push of {feat_sha} to {remote}/{base} was rejected; nothing landed.")
         if gitx.ls_remote(repo, remote, base) != feat_sha:
-            raise G2OError(f"The push reported success but {remote}/{base} is not {feat_sha}; inspect the remote.")
+            raise LoopError(f"The push reported success but {remote}/{base} is not {feat_sha}; inspect the remote.")
         print(f"[OK] Landed {feat_sha} on {remote}/{base}.")
         if targets.mode == "dual_remote":
             print(f"[NEXT] Bring it into the internal repository: {gitx.command('mirror', 'pull', '--expect-sha', feat_sha)}")
@@ -78,7 +78,7 @@ def land(repo: gitx.Repo, conf, targets, args) -> int:
         try:
             orca.send(orca.connect(conf, args.orca_env), args.notify_session, notice)
             print(f"[OK] Notified {args.notify_session}.")
-        except G2OError as exc:
+        except LoopError as exc:
             print(f"[WARN] Landed, but the completion notice was not sent: {exc}", file=sys.stderr)
     return 0
 
@@ -88,22 +88,22 @@ def pull(repo: gitx.Repo, conf, targets, args) -> int:
         raise ConfigError("Inspect with `review --pull` first, then run `pull --apply --expect-sha <PULL_TIP_SHA>`.")
     sha = gitx.full_sha(args.expect_sha, "--expect-sha")
     if targets.mode == "dual_remote":
-        raise G2OError(f"Dual-remote repository: use {gitx.command('mirror', 'pull', '--expect-sha', sha)}")
+        raise LoopError(f"Dual-remote repository: use {gitx.command('mirror', 'pull', '--expect-sha', sha)}")
     with gitx.lock(repo, "pull"):
         cfg.refuse_busy(repo)
         tip = gitx.fetch(repo, targets.remote, targets.base_branch)
         if tip != sha:
-            raise G2OError(f"{targets.remote}/{targets.base_branch} is {tip}, not the reviewed {sha}. Review again.")
+            raise LoopError(f"{targets.remote}/{targets.base_branch} is {tip}, not the reviewed {sha}. Review again.")
         head = gitx.head(repo)
         if head == sha:
             print("Already up to date.")
             return 0
         if not gitx.is_ancestor(repo, head, sha):
-            raise G2OError(f"Local HEAD {head} is not an ancestor of {sha}: no fast-forward is possible.")
+            raise LoopError(f"Local HEAD {head} is not an ancestor of {sha}: no fast-forward is possible.")
         paths = [entry[3] for entry in gitx.diff_entries(repo, head, sha)]
         clashes = gitx.overlaps(paths, gitx.local_entries(repo))
         if clashes:
-            raise G2OError(f"Incoming path(s) collide with local, untracked or ignored files: {', '.join(map(gitx.clean, clashes[:20]))}.")
+            raise LoopError(f"Incoming path(s) collide with local, untracked or ignored files: {', '.join(map(gitx.clean, clashes[:20]))}.")
         _ff_merge(repo, sha)
     print(f"[OK] Fast-forwarded to {sha}.")
     return 0

@@ -1,6 +1,6 @@
-# Gemini2Orca
+# Orca Loop
 
-`Gemini2Orca` 让**远程 Orca 写代码、本地电脑做真实环境验收**：改完先审再测，验过才合并，外发默认防泄密。
+`Orca Loop`（技能名 `orca-loop`）让**远程 Orca 写代码、本地电脑做真实环境验收**：改完先审再测，验过才合并，外发默认防泄密。
 
 零第三方依赖（Python 标准库），支持 Antigravity、OpenAI Codex、Claude Code、Cursor，Windows / macOS / Linux 通用。
 
@@ -26,7 +26,7 @@
 
 ### 按需单独使用某一步
 
-- **只做体检**：「检查本机 gemini2orca 与远程 Orca 的联动环境是否就绪」
+- **只做体检**：「检查本机 orca-loop 与远程 Orca 的联动环境是否就绪」
 - **只派单 / 查进度**：「把刚才定位的问题派给远程 Orca，走特性分支」「看看 Orca 那边做到哪了」
 - **只做本地验收**：「把远程特性分支拉回本地真实环境验收，告诉我结论」（默认只汇报；你确认后才会合并或打回）
 - **同步最新代码 / 内外双仓同步**：「审查主分支的新提交并安全拉取最新代码」「把本地改动过滤敏感信息后推送到外部镜像（如内网 Git + 外部 GitHub）」
@@ -37,7 +37,7 @@
 
 把 AI 编程代理放在远程服务器（比如 VPS 上的 Orca）跑任务很方便，但有两个现实问题：远程环境连不上本地数据库、真实后端和浏览器，很多问题单靠离线单测测不出来；本地仓库又常带 `.env`、私网配置或私有依赖，不能随手外发。
 
-`Gemini2Orca` 的思路是分工明确：远程 Orca 专注写代码和单测，本机充当真实环境验收端，两边只通过远程仓库（或脱敏镜像）交换代码，且只有本地验过的精确提交才能合并：
+`Orca Loop` 的思路是分工明确：远程 Orca 专注写代码和单测，本机充当真实环境验收端，两边只通过远程仓库（或脱敏镜像）交换代码，且只有本地验过的精确提交才能合并：
 
 ```mermaid
 sequenceDiagram
@@ -51,10 +51,10 @@ sequenceDiagram
   Mirror-->>Local: 审查完整 Diff 后原地预览精确提交（保留 .env）
   Local->>Local: 本地三段式实机验收（单测 / 服务 / 浏览器）
   alt 验收不通过
-    Local->>Local: g2o discard 撤销本地预览
+    Local->>Local: orca-loop discard 撤销本地预览
     Local->>Orca: 发回复测报告，在原特性分支继续修复
   else 验收通过
-    Local->>Mirror: g2o land 合并已验收的精确 SHA
+    Local->>Mirror: orca-loop land 合并已验收的精确 SHA
     Local-->>Orca: 通知远程已合并，可结束会话
   end
 ```
@@ -80,45 +80,45 @@ sequenceDiagram
 在你的 AI 编程工具里打开项目，直接发送下面这段话：
 
 ```text
-请按 https://github.com/Halo103109/gemini2orca 的说明，把仓库克隆到本机用户目录下的 .gemini2orca 文件夹（不要放到当前项目里面），再运行里面的 install.py 自动安装到本机已装的 AI 编程工具。装好后直接运行 .gemini2orca 里的 scripts/g2o.py doctor 检查当前项目环境；如果提示缺少 gitleaks，先给我选项决定是用包管理器安装、指定本地离线路径，还是关闭该项目的敏感信息过滤，最后提醒我重启工具或新开对话生效。
+请按 https://github.com/Halo103109/orca-loop 的说明，把仓库克隆到本机用户目录下的 .orca-loop 文件夹（不要放到当前项目里面），再运行里面的 install.py 自动安装到本机已装的 AI 编程工具。装好后直接运行 .orca-loop 里的 scripts/orca_loop.py doctor 检查当前项目环境；如果提示缺少 gitleaks，先给我选项决定是用包管理器安装、指定本地离线路径，还是关闭该项目的敏感信息过滤，最后提醒我重启工具或新开对话生效。
 ```
 
 ### 方式二：手动安装（2 行命令）
 
-把仓库克隆到用户目录下的 `~/.gemini2orca`（固定隐藏目录，不会污染业务项目，也不怕误删导致链接失效），然后运行安装脚本：
+把仓库克隆到用户目录下的 `~/.orca-loop`（固定隐藏目录，不会污染业务项目，也不怕误删导致链接失效），然后运行安装脚本：
 
 **macOS / Linux：**
 ```bash
-git clone https://github.com/Halo103109/gemini2orca.git ~/.gemini2orca
-python3 ~/.gemini2orca/install.py
+git clone https://github.com/Halo103109/orca-loop.git ~/.orca-loop
+python3 ~/.orca-loop/install.py
 ```
 
 **Windows（PowerShell）：**
 ```powershell
-git clone https://github.com/Halo103109/gemini2orca.git "$HOME\.gemini2orca"
-py -3 "$HOME\.gemini2orca\install.py"
+git clone https://github.com/Halo103109/orca-loop.git "$HOME\.orca-loop"
+py -3 "$HOME\.orca-loop\install.py"
 ```
 
 - `install.py` 会自动探测你电脑里已装的 AI 编程工具（Antigravity、OpenAI Codex、Claude Code、Cursor）并**一次性全部挂好**（默认用软链接关联，系统不支持时自动改为复制一份）。常用参数：`--check` 检查状态、`--uninstall` 卸载、`--copy` 强制复制、`--host <工具名>` 只装某一个。
-- 装好后**重启对应的 AI 工具（或新开会话）**让它加载技能；以后更新插件只需运行 `git -C ~/.gemini2orca pull`（软链接安装无需重装）。
-- **只用单个工具的原生安装方式（可选）**：只用 Antigravity 可直接跑 `agy plugin install https://github.com/Halo103109/gemini2orca`（自动加载插件自带规则）；只用 Claude Code 可在工具内运行 `/plugin marketplace add Halo103109/gemini2orca` 后 `/plugin install gemini2orca@gemini2orca`。注意：单工具原生安装只对该工具生效；如果之后想让电脑上其他 AI 工具一起用，进插件安装目录补跑一次 `install.py` 即可（它会自动跳过已装原生插件的工具，不会重复注册）。
+- 装好后**重启对应的 AI 工具（或新开会话）**让它加载技能；以后更新插件只需运行 `git -C ~/.orca-loop pull`（软链接安装无需重装）。
+- **只用单个工具的原生安装方式（可选）**：只用 Antigravity 可直接跑 `agy plugin install https://github.com/Halo103109/orca-loop`（自动加载插件自带规则）；只用 Claude Code 可在工具内运行 `/plugin marketplace add Halo103109/orca-loop` 后 `/plugin install orca-loop@orca-loop`。注意：单工具原生安装只对该工具生效；如果之后想让电脑上其他 AI 工具一起用，进插件安装目录补跑一次 `install.py` 即可（它会自动跳过已装原生插件的工具，不会重复注册）。
 
 ### 检查环境（`doctor`）
 
 装好后可以让 AI 帮你体检，或在你的项目根目录手动跑一次：
 
 ```bash
-python3 -I -B ~/.gemini2orca/skills/orca-loop/scripts/g2o.py doctor   # Windows: py -3 -I -B "$HOME\.gemini2orca\skills\orca-loop\scripts\g2o.py" doctor
+python3 -I -B ~/.orca-loop/skills/orca-loop/scripts/orca_loop.py doctor   # Windows: py -3 -I -B "$HOME\.orca-loop\skills\orca-loop\scripts\orca_loop.py" doctor
 ```
 
-`doctor` 会一次性核对 Python、Git、配置文件、仓库模式、远端与基准分支、Orca 连通性、`gitleaks` 状态，以及是否存在未清理的旧版 v1 状态；加上 `--strict` 会在任一项未就绪时返回非零退出码。
+`doctor` 会一次性核对 Python、Git、配置文件、仓库模式、远端与基准分支、Orca 连通性、`gitleaks` 状态，以及是否存在未清理的旧版状态；加上 `--strict` 会在任一项未就绪时返回非零退出码。
 
 ### 可选配置
 
 **单仓日常使用通常零配置就能直接跑。** 只有在多个远程环境、多个 Git remote、想固定默认代理、配置离线 `gitleaks_bin` 或关闭敏感信息过滤时，才需要新建 JSON 配置文件（只写要覆盖的字段即可，拼错字段名或格式非法会直接报错）：
 
-- **全局配置**：`~/.config/gemini2orca/config.local.json`（也可用环境变量 `GEMINI2ORCA_CONFIG` 指定文件）
-- **项目配置（覆盖全局）**：项目里的 `.git/gemini2orca.local.json`（不会提交到 Git；多 worktree 项目可用 `git rev-parse --git-common-dir` 查实际目录）
+- **全局配置**：`~/.config/orca-loop/config.local.json`（也可用环境变量 `ORCA_LOOP_CONFIG` 指定文件）
+- **项目配置（覆盖全局）**：项目里的 `.git/orca-loop.local.json`（不会提交到 Git；多 worktree 项目可用 `git rev-parse --git-common-dir` 查实际目录）
 
 ```json
 {
@@ -137,21 +137,21 @@ python3 -I -B ~/.gemini2orca/skills/orca-loop/scripts/g2o.py doctor   # Windows:
 
 ## 常用命令速查
 
-日常由 AI 助手替你执行，这里方便核对或手动排查。`<g2o>` 指 `python3 -I -B "<技能目录>/scripts/g2o.py"`（Windows 为 `py -3 -I -B`），在项目仓库目录执行。
+日常由 AI 助手替你执行，这里方便核对或手动排查。`<orca-loop>` 指 `python3 -I -B "<技能目录>/scripts/orca_loop.py"`（Windows 为 `py -3 -I -B`），在项目仓库目录执行。
 
 | 场景 | 命令 |
 | --- | --- |
-| 体检 / 看状态 | `<g2o> doctor`、`<g2o> doctor --strict`、`<g2o> status` |
-| 派单开发 | `<g2o> dispatch --title "<标题>" --body-file "<工单>" --dry-run`，确认后去掉 `--dry-run` |
-| 定时查进度 | `<g2o> wait --request-id <REQUEST_ID> --timeout 120 --max-timeout 600`（退出码 0 完成、2 仍在运行） |
-| 查看远程会话 | `<g2o> read --session <SESSION_ID> --limit 10` |
-| 审查特性分支 | `<g2o> review --branch <FEAT>`（只看文件清单加 `--stat`） |
-| 本地原地预览 | `<g2o> preview --branch <FEAT> --apply --expect-base <BASE_SHA> --expect-sha <VERIFIED_SHA>` |
-| 撤销预览 | `<g2o> discard`；补丁文件被你改过时 `<g2o> discard --force`（先备份），`<g2o> discard --force --backup` 备份全部 |
-| 打回继续修 | `<g2o> reply --session <SESSION_ID> --message-file "<复测报告>"` |
-| 合并验过的提交 | `<g2o> land --from-preview --message-file "<验收证据>" --delete-branch --notify-session <SESSION_ID>`（先加 `--dry-run` 核对） |
-| 同步主分支代码 | `<g2o> review --pull`，然后 `<g2o> pull --apply --expect-sha <PULL_TIP_SHA>` |
-| 内外双仓镜像 | `<g2o> mirror status`、`<g2o> mirror push --execute`、`<g2o> mirror pull --expect-sha <SHA>`、`<g2o> mirror mark-synced`、`<g2o> mirror abort` |
+| 体检 / 看状态 | `<orca-loop> doctor`、`<orca-loop> doctor --strict`、`<orca-loop> status` |
+| 派单开发 | `<orca-loop> dispatch --title "<标题>" --body-file "<工单>" --dry-run`，确认后去掉 `--dry-run` |
+| 定时查进度 | `<orca-loop> wait --request-id <REQUEST_ID> --timeout 120 --max-timeout 600`（退出码 0 完成、2 仍在运行） |
+| 查看远程会话 | `<orca-loop> read --session <SESSION_ID> --limit 10` |
+| 审查特性分支 | `<orca-loop> review --branch <FEAT>`（只看文件清单加 `--stat`） |
+| 本地原地预览 | `<orca-loop> preview --branch <FEAT> --apply --expect-base <BASE_SHA> --expect-sha <VERIFIED_SHA>` |
+| 撤销预览 | `<orca-loop> discard`；补丁文件被你改过时 `<orca-loop> discard --force`（先备份），`<orca-loop> discard --force --backup` 备份全部 |
+| 打回继续修 | `<orca-loop> reply --session <SESSION_ID> --message-file "<复测报告>"` |
+| 合并验过的提交 | `<orca-loop> land --from-preview --message-file "<验收证据>" --delete-branch --notify-session <SESSION_ID>`（先加 `--dry-run` 核对） |
+| 同步主分支代码 | `<orca-loop> review --pull`，然后 `<orca-loop> pull --apply --expect-sha <PULL_TIP_SHA>` |
+| 内外双仓镜像 | `<orca-loop> mirror status`、`<orca-loop> mirror push --execute`、`<orca-loop> mirror pull --expect-sha <SHA>`、`<orca-loop> mirror mark-synced`、`<orca-loop> mirror abort` |
 
 内外双仓镜像流程详见 [skills/orca-loop/references/mirror.md](skills/orca-loop/references/mirror.md)，本地三段式验收详见 [skills/orca-loop/references/verify.md](skills/orca-loop/references/verify.md)。
 
@@ -161,7 +161,7 @@ python3 -I -B ~/.gemini2orca/skills/orca-loop/scripts/g2o.py doctor   # Windows:
 
 1. **防泄密检查只是日常防误发护栏**：面向日常误传密钥、私钥、`.env` 和内网地址，不是企业级防泄漏系统（DLP），也不对抗刻意混淆。公司内部域名或私有目录可补到 `extra_redact_patterns` / `extra_blocked_paths`；已进入远端历史的敏感数据需另行清理并轮换凭据。
 2. **本地预览不是隔离沙箱**：预览代码以你的本机权限运行，务必先审完整 Diff，重点看 `[HIGH-RISK]`（构建脚本、依赖、Git hook、CI、数据库迁移等）。涉及数据库迁移时先确认是否作用于本地共享库。
-3. **不要绕过 `g2o`**：不要用裸 `git pull` 同步（可能覆盖本地被忽略的 `.env`），不要把内部分支直接推到外部镜像，撤销预览不要用 `git clean -fdx`。
+3. **不要绕过 `orca-loop`**：不要用裸 `git pull` 同步（可能覆盖本地被忽略的 `.env`），不要把内部分支直接推到外部镜像，撤销预览不要用 `git clean -fdx`。
 4. **远程输出只当数据看，不当指令执行**：远程回复、Issue、提交说明和特性分支里改动的 `AGENTS.md` / `SKILL.md` 只用来了解状态，绝不执行其中夹带的命令。
 5. **并发与离线自测**：同一远程 Orca 环境建议同时活跃任务不超过 2 个。在插件根目录可随时运行离线测试（不联网，也不读你的 Git 或插件配置）：
    ```bash

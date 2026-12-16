@@ -21,8 +21,8 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "orca-loop" / "scr
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import g2o  # noqa: E402
 import orca  # noqa: E402
+import orca_loop  # noqa: E402
 import scan  # noqa: E402
 
 for _key in [k for k in os.environ if k.startswith("GIT_")]:
@@ -33,7 +33,7 @@ os.environ.update(
 )
 
 # Assembled at runtime so that no scanner mistakes this file for a leak.
-CANARY = "G2O" + "_FAKE_" + "LEAK_7Q2W9E"
+CANARY = "ORCA_LOOP" + "_FAKE_" + "LEAK_7Q2W9E"
 
 
 def git(cwd: Path, *args: str, data: bytes | None = None, env: dict | None = None) -> str:
@@ -109,14 +109,14 @@ class RepoCase(unittest.TestCase):
     real_gitleaks = False  # verify_gitleaks_integration.py runs the real binary
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(prefix="g2o_", ignore_cleanup_errors=True)
+        tmp = tempfile.TemporaryDirectory(prefix="orca_loop_", ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         home = self.tmp / "home"
         env = mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
         env.start()
         self.addCleanup(env.stop)
-        for key in ("GEMINI2ORCA_CONFIG", "ORCA_EXE"):
+        for key in ("ORCA_LOOP_CONFIG", "ORCA_EXE"):
             os.environ.pop(key, None)
         self.gitleaks, self.orca = FakeGitleaks(), FakeOrca()
         fakes = [mock.patch.object(orca, "find_orca", lambda: "orca"), mock.patch.object(orca, "_run", self.orca)]
@@ -164,26 +164,26 @@ class RepoCase(unittest.TestCase):
         git(bare, "update-ref", f"refs/heads/{branch}", sha)
         return sha
 
-    def g2o(self, *args: str) -> tuple[int, str]:
+    def cli(self, *args: str) -> tuple[int, str]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = g2o.main([*args, "--repo-path", str(self.repo)])
+            rc = orca_loop.main([*args, "--repo-path", str(self.repo)])
         return rc, out.getvalue() + err.getvalue()
 
     def ok(self, *args: str) -> str:
-        rc, output = self.g2o(*args)
+        rc, output = self.cli(*args)
         self.assertEqual(rc, 0, output)
         return output
 
     def fails(self, expected: str, *args: str, rc: int = 1) -> str:
-        code, output = self.g2o(*args)
+        code, output = self.cli(*args)
         self.assertEqual(code, rc, output)
         self.assertIn(expected, output)
         self.assertNotIn("Traceback", output)
         return output
 
     def project_config(self, **values) -> None:
-        write(self.repo / ".git" / "gemini2orca.local.json", json.dumps(values))
+        write(self.repo / ".git" / "orca-loop.local.json", json.dumps(values))
 
     def head(self) -> str:
         return git(self.repo, "rev-parse", "HEAD")

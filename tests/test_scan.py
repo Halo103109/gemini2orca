@@ -71,7 +71,7 @@ class NetworkCheckTest(unittest.TestCase):
 
     def test_public_addresses_versions_and_file_names_pass(self) -> None:
         for text in ("dns 8.8.8.8", "release v10.1.2.3", "version 1.2.3.4.5", "100.128.0.1", "2001:4860::8888",
-                     "std::vector<int> a::b", "edit gemini2orca.local.json", "https://github.com/acme/app", "12:30:45",
+                     "std::vector<int> a::b", "edit orca-loop.local.json", "https://github.com/acme/app", "12:30:45",
                      "ssh://git@github.com/acme/app.git"):
             self.assertEqual(self.rules(text), [], text)
 
@@ -136,7 +136,7 @@ class GitleaksRunnerTest(RepoCase):
 
     def test_global_policy_is_read_from_global_config_only(self) -> None:
         policy = write(self.tmp / "team.toml", "title = 'team'\n")
-        write(self.tmp / "home" / ".config" / "gemini2orca" / "config.local.json", '{"gitleaks_config": "../../../team.toml"}')
+        write(self.tmp / "home" / ".config" / "orca-loop" / "config.local.json", '{"gitleaks_config": "../../../team.toml"}')
         self.assertEqual(cfg.load(gitx.open_repo(str(self.repo))).gitleaks_config.resolve(), policy.resolve())
 
     def test_tree_scan_uses_original_names_and_rejects_control_files(self) -> None:
@@ -157,7 +157,7 @@ class GitleaksRunnerTest(RepoCase):
 
     def test_global_gitleaks_bin_and_secret_scan_switches(self) -> None:
         offline = write(self.tmp / "bin" / "gitleaks", "#!/bin/sh\n")
-        write(self.tmp / "home" / ".config" / "gemini2orca" / "config.local.json",
+        write(self.tmp / "home" / ".config" / "orca-loop" / "config.local.json",
               f'{{"gitleaks_bin": "{offline.as_posix()}"}}')
         loaded = cfg.load(gitx.open_repo(str(self.repo)))
         self.assertEqual(loaded.gitleaks_bin.resolve(), offline.resolve())

@@ -125,7 +125,7 @@ def find_gitleaks(conf=None) -> tuple[str, str]:
     exe = str(configured) if configured else (shutil.which("gitleaks") or "")
     if not exe:
         return "", ""
-    with tempfile.TemporaryDirectory(prefix="g2o_gl_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="orca_loop_gl_") as tmp:
         proc = gitx.run([exe, "version"], cwd=tmp, env=_env(), timeout=60)
     return exe, gitx.text(proc.stdout).strip() if proc.returncode == 0 else ""
 
@@ -163,7 +163,7 @@ def _run_gitleaks(argv: list[str], data: bytes | None, cwd: str) -> subprocess.C
 def _gitleaks(target: list[str], data: bytes | None, conf, label: str, root: str = "") -> None:
     """Run gitleaks' default rules, then the global `gitleaks_config` as an additional check (never instead)."""
     exe = require_gitleaks(conf)
-    with tempfile.TemporaryDirectory(prefix="g2o_gl_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="orca_loop_gl_") as tmp:
         default = Path(tmp, "default.toml")
         default.write_text(_DEFAULT_POLICY, encoding="utf-8")
         ignore = Path(tmp, "empty.gitleaksignore")
@@ -190,10 +190,11 @@ def _describe(report: Path, root: str) -> str:
     except (OSError, ValueError):
         return "potential secrets (the report was unreadable)"
     items = []
+    root_norm = root.replace("\\", "/").rstrip("/") if root else ""
     for finding in findings[:20]:
-        file = str(finding.get("File") or "")
-        if root and file.startswith(root):
-            file = file[len(root):].lstrip("/\\").replace("\\", "/")
+        file = str(finding.get("File") or "").replace("\\", "/")
+        if root_norm and file.lower().startswith(root_norm.lower() + "/"):
+            file = file[len(root_norm) + 1:]
         where = f"{file}:{finding.get('StartLine')}" if file else f"line {finding.get('StartLine')}"
         items.append(gitx.clean(f"{finding.get('RuleID')} at {where}"))
     return f"{len(findings)} finding(s): " + "; ".join(items)

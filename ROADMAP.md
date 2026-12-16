@@ -1,13 +1,13 @@
-# gemini2orca 项目定位与路线图
+# orca-loop 项目定位与路线图
 
 > 第 1～5 节为长期稳定边界：任何突破这些原则、范围或复杂度预算的提案，须在独立讨论或同一 PR 中明确说明理由。第 6 节随版本滚动更新。
 
 ## 1. 项目定位
 
-`gemini2orca` 将**远程 Orca 编码代理**与**本地真实环境验收端（Verifier）**连接在一起：
+`orca-loop`（原名 `gemini2orca`）将**远程 Orca 编码代理**与**本地真实环境验收端（Verifier）**连接在一起：
 远程代理在特性分支完成开发与离线单测；本地先审完整 Diff，再在真实服务、数据库与浏览器中验证；只有本地验证通过的精确提交（完整 SHA）才能落地到基准分支。发往远程的文字与代码先经过敏感路径过滤、私网地址检查与 `gitleaks` 扫描。
 
-项目以**单一 Python 3 标准库 CLI（`g2o`）+ 通用 Agent Skill（`orca-loop`）**发布，原生面向 **Antigravity、OpenAI Codex、Claude Code、Cursor** 及其他支持 Agent Skills 与本地命令执行的 AI 编程工具。在不同工具之间切换时复用同一套命令、任务记录与验收标准。
+项目以**单一 Python 3 标准库 CLI（`orca_loop.py`）+ 通用 Agent Skill（`orca-loop`）**发布，原生面向 **Antigravity、OpenAI Codex、Claude Code、Cursor** 及其他支持 Agent Skills 与本地命令执行的 AI 编程工具。在不同工具之间切换时复用同一套命令、任务记录与验收标准。
 
 ## 2. 真实威胁模型
 
@@ -21,7 +21,7 @@
 
 ## 3. 设计原则
 
-1. **只落地本地验过的提交**：审查、预览与落地全程绑定完整 commit SHA（基线尖端 `B` 与特性尖端 `F`）；基线或代码变化即中止重审。验收通过后由本地 `g2o land` 直接快进推送已验收的 `F`（受保护分支则提示 `gh pr create`）。
+1. **只落地本地验过的提交**：审查、预览与落地全程绑定完整 commit SHA（基线尖端 `B` 与特性尖端 `F`）；基线或代码变化即中止重审。验收通过后由本地 `orca-loop land` 直接快进推送已验收的 `F`（受保护分支则提示 `gh pr create`）。
 2. **复用成熟工具，不做重造**：版本控制与补丁交给 `git`，通用密钥检测交给 `gitleaks` v8（`stdin` + `dir`，保持原文件名），远程会话交给 `orca`，项目管理交给外部工具，本项目只做把它们串起来的薄层。
 3. **默认 fail-closed，按需显式可配**：外发动作默认开启敏感信息过滤（`secret_scan: true`），缺 `gitleaks`、配置非法或 SHA 不符一律中止，不设静默降级扫描器；支持通过全局 `gitleaks_bin` 指定离线可执行文件，非涉密/完全离线项目仅允许用户显式配置 `secret_scan: false`（并可通过 `warn_scan_disabled: false` 关闭已停用提醒）。本地只读诊断、审查、预览与清理不依赖 `gitleaks`。
 4. **不覆盖用户的工作**：默认采用主工作区原地预览以直接复用 `.env`、依赖与热重载服务；撤销只还原本工具改过的文件，发现用户编辑、冲突或不明状态时停下并保留现场（`--force` 先备份再还原）。
@@ -61,6 +61,7 @@
 `v2.0.0` 已交付 Phase 0～2，后续新能力一律按第 5 节准入清单评审。
 
 - **Phase 0（已完成）**：落盘 `ROADMAP.md`，CI 接入仅报告模式的 `tests/test_budget.py`，冻结 v1 功能增长。
-- **Phase 1（已完成）**：在 `skills/orca-loop/scripts/` 重建精简核心（`g2o`/`gitx`/`cfg`/`scan`/`orca`/`preview`/`land`）与可选 `mirror.py`，外发扫描全面交给 `gitleaks` v8，本地 `g2o land` 快进落地；交付标准库 `install.py`、Claude Code 清单、按需 `references/` 手册与 v1→v2 迁移指南。
+- **Phase 1（已完成）**：在 `skills/orca-loop/scripts/` 重建精简核心（`orca_loop`/`gitx`/`cfg`/`scan`/`orca`/`preview`/`land`）与可选 `mirror.py`，外发扫描全面交给 `gitleaks` v8，本地 `orca-loop land` 快进落地；交付标准库 `install.py`、Claude Code 清单、按需 `references/` 手册与迁移指南。
 - **Phase 2（已完成 · `v2.0.0`）**：移除 v1 脚本、多余技能与按版本号堆叠的旧测试，收口为唯一自包含技能 `skills/orca-loop/`；瘦身 `README.md`（保留通用的 Mermaid 时序图）；四份插件清单统一为 `2.0.0`；CI 预算门禁切换为强制模式。
 - **`v2.1.0`（已完成）**：在保持默认 fail-closed 扫描的前提下，新增全局离线 `gitleaks_bin`、用户显式 `secret_scan` 开关与可静音的黄色警告开关 `warn_scan_disabled`，并补齐安装后 `gitleaks` 缺失提示与 `SKILL.md` 交互引导。
+- **`v2.2.0`（已完成）**：全仓统一更名为 `orca-loop`（插件名、技能名、CLI `orca_loop.py`、配置与状态文件路径全部归一），消除平台绑定命名以便上架多工具插件市场。

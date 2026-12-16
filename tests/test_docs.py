@@ -1,4 +1,4 @@
-"""Documented commands match the real g2o CLI, the four manifests agree, and no stale v1 instruction returns."""
+"""Documented commands match the real orca_loop CLI, the four manifests agree, and no stale legacy instruction returns."""
 
 import json
 import re
@@ -6,22 +6,23 @@ import unittest
 
 from support import SCRIPTS
 
-import g2o
+import orca_loop
 
 SKILL_DIR = SCRIPTS.parent
 ROOT = SKILL_DIR.parent.parent
 README, RULES, SKILL = ROOT / "README.md", ROOT / "rules" / "AGENTS.md", SKILL_DIR / "SKILL.md"
 CURRENT = [README, RULES, SKILL, *sorted((SKILL_DIR / "references").glob("*.md"))]
-DOCS = [*CURRENT, ROOT / "docs" / "migration.md"]  # the migration guide may name v1 commands in its table
-COMMAND_RE = re.compile(r"(?:<g2o>|g2o\.py\"?) ([a-z][a-z-]*)([^`\n|]*)")
+DOCS = [*CURRENT, ROOT / "docs" / "migration.md"]  # the migration guide may name legacy commands in its table
+COMMAND_RE = re.compile(r"(?:<orca-loop>|orca_loop\.py\"?) ([a-z][a-z-]*)([^`\n|]*)")
 FLAG_RE = re.compile(r"(?<!\S)\[?(--[a-z][a-z-]*)")
-STALE = ("sync_mirror.py", "orca_handoff.py", "GEMINI2ORCA_HOME", "handoff-orca", "verify-live", "sync-mirror")
+STALE = ("sync_mirror.py", "orca_handoff.py", "GEMINI2ORCA_HOME", "handoff-orca", "verify-live", "sync-mirror",
+         "g2o.py", "gemini2orca")
 MANIFESTS = ("plugin.json", ".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json")
 SECTIONS = ("## 怎么使用", "## 为什么做这个插件", "## 安装与配置", "## 常用命令速查", "## 注意事项")
 
 
 def documented_commands() -> list[tuple[str, tuple[str, ...], list[str]]]:
-    """(doc, subcommand path, flags) per example; `<g2o> a / b --x` and `<g2o> mirror a / b` list siblings."""
+    """(doc, subcommand path, flags) per example; `<orca-loop> a / b --x` and `<orca-loop> mirror a / b` list siblings."""
     found = []
     for doc in DOCS:
         for m in COMMAND_RE.finditer(doc.read_text(encoding="utf-8")):
@@ -41,7 +42,7 @@ class TestDocumentedCommands(unittest.TestCase):
         commands = documented_commands()
         for doc, path, flags in commands:
             with self.subTest(doc=doc, command=" ".join([*path, *flags])):
-                parser = g2o.build_parser()
+                parser = orca_loop.build_parser()
                 for name in path:
                     parser = next(a.choices for a in parser._actions if isinstance(a.choices, dict)).get(name)
                     self.assertIsNotNone(parser, name)
@@ -78,7 +79,7 @@ class TestDocContent(unittest.TestCase):
         self.assertEqual(text.count("```mermaid"), 1)
         block = re.search(r"```mermaid\nsequenceDiagram\n(.*?)```", text[positions[1]:positions[2]], re.DOTALL)
         self.assertIsNotNone(block, "the sequenceDiagram must stay under '## 为什么做这个插件'")
-        for needle in ("本地 Verifier（真实运行环境）", "participant Orca", "alt ", "else ", "g2o discard", "g2o land"):
+        for needle in ("本地 Verifier（真实运行环境）", "participant Orca", "alt ", "else ", "orca-loop discard", "orca-loop land"):
             self.assertIn(needle, block.group(1))
         self.assertTrue("(ROADMAP.md)" in text and "(docs/migration.md)" in text)
 
@@ -88,11 +89,11 @@ class TestManifests(unittest.TestCase):
         for rel in MANIFESTS:
             data = json.loads((ROOT / rel).read_text(encoding="utf-8"))
             if "plugins" in data:
-                self.assertEqual((data["name"], data["metadata"]["version"], len(data["plugins"])), ("gemini2orca", "2.1.0", 1))
+                self.assertEqual((data["name"], data["metadata"]["version"], len(data["plugins"])), ("orca-loop", "2.2.0", 1))
             for entry in data.get("plugins", [data]):
                 with self.subTest(manifest=rel):
                     self.assertEqual((entry["name"], entry["version"], entry["repository"]),
-                                     ("gemini2orca", "2.1.0", "https://github.com/Halo103109/gemini2orca"))
+                                     ("orca-loop", "2.2.0", "https://github.com/Halo103109/orca-loop"))
                     if "skills" in entry:
                         self.assertEqual([p.parent.name for p in (ROOT / entry["skills"]).glob("*/SKILL.md")], ["orca-loop"])
                     ui = entry.get("interface", {})

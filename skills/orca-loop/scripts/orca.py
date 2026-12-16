@@ -19,7 +19,7 @@ from pathlib import Path
 
 import gitx
 import scan
-from gitx import ConfigError, G2OError
+from gitx import ConfigError, LoopError
 
 MAX_PROMPT = 24_000  # keeps `orca worktree create --prompt=...` well inside the Windows command line limit
 MAX_MESSAGE = 30_000
@@ -120,11 +120,11 @@ def connect(conf, cli_env: str = "", cli_repo: str = "", slug: str | None = None
     """Runtime ready, exactly one environment and (when `slug` is given) exactly one repository."""
     exe = find_orca()
     if not exe:
-        raise G2OError("Orca CLI not found. Install and sign in to Orca, or set ORCA_EXE.")
+        raise LoopError("Orca CLI not found. Install and sign in to Orca, or set ORCA_EXE.")
     code, status, err = call(exe, "status")
     runtime = _obj(_obj(_obj(status).get("result")).get("runtime"))
     if code != 0 or runtime.get("reachable") is False:
-        raise G2OError(f"Orca runtime is not ready (`orca status`): {error_text(status, err)}. Start Orca and sign in.")
+        raise LoopError(f"Orca runtime is not ready (`orca status`): {error_text(status, err)}. Start Orca and sign in.")
     target = Orca(exe, *_pick_env(exe, conf, cli_env))
     if slug is not None:
         target.repo, target.repo_source = _pick_repo(target, conf, cli_repo, slug)
@@ -134,7 +134,7 @@ def connect(conf, cli_env: str = "", cli_repo: str = "", slug: str | None = None
 def _listing(exe: str, args: tuple[str, ...], key: str) -> list[dict]:
     code, envelope, err = call(exe, *args)
     if code != 0:
-        raise G2OError(f"`orca {' '.join(args)}` failed: {error_text(envelope, err)}")
+        raise LoopError(f"`orca {' '.join(args)}` failed: {error_text(envelope, err)}")
     return [item for item in _obj(_obj(envelope).get("result")).get(key) or [] if isinstance(item, dict)]
 
 
@@ -148,7 +148,7 @@ def _pick_env(exe: str, conf, cli: str) -> tuple[str, str]:
     if len(matches) != 1:
         names = ", ".join(str(e.get("name") or e.get("id")) for e in envs) or "none"
         what = f"'{wanted}' matches {len(matches)}" if wanted else f"{len(envs)} are paired"
-        raise G2OError(f"No unique Orca environment ({what}; available: {names}). Pass --orca-env or set 'orca_env'.")
+        raise LoopError(f"No unique Orca environment ({what}; available: {names}). Pass --orca-env or set 'orca_env'.")
     return wanted or str(matches[0].get("name") or matches[0].get("id")), source
 
 
@@ -175,7 +175,7 @@ def _pick_repo(target: Orca, conf, cli: str, slug: str) -> tuple[str, str]:
         matches, source = [r for r in repos if slug and slug in _repo_slugs(r)], f"remote is {slug or '<no owner/repo>'}"
     if len(matches) != 1:
         names = ", ".join(str(r.get("displayName") or r.get("id")) for r in repos) or "none"
-        raise G2OError(
+        raise LoopError(
             f"No unique Orca repository on '{target.env}' ({wanted or source}: {len(matches)} match(es); "
             f"available: {names}). Pass --orca-repo id:<id> or set 'orca_repo'."
         )
@@ -233,7 +233,7 @@ def dispatch(repo: gitx.Repo, conf, targets, args) -> int:
     if len(prompt) > MAX_PROMPT:
         raise ConfigError(f"The prompt has {len(prompt)} characters (limit {MAX_PROMPT}). Shorten the body.")
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:28].strip("-") or "task"
-    name = branch or f"g2o-{slug}-{datetime.now():%m%d%H%M}"
+    name = branch or f"orca-loop-{slug}-{datetime.now():%m%d%H%M}"
     scan.check_text("\n".join((title, prompt, name)), "dispatch", conf)
     argv = [
         "worktree", "create", "--environment", target.env, "--repo", target.repo, "--base-branch", base,
@@ -252,7 +252,7 @@ def dispatch(repo: gitx.Repo, conf, targets, args) -> int:
         hint = (f" operationId={operation}: check `orca worktree ps --environment {target.env}` first and retry only "
                 f"the identical orca command with `--retry-launch {operation}`." if operation else
                 f" Check `orca worktree ps --environment {target.env}` before anything else.")
-        raise G2OError(f"orca worktree create failed: {error_text(result, err)}. Do NOT relaunch blindly.{hint}")
+        raise LoopError(f"orca worktree create failed: {error_text(result, err)}. Do NOT relaunch blindly.{hint}")
     return _report_launch(result, target, args.json)
 
 
@@ -264,13 +264,13 @@ def _report_launch(result: dict | None, target: Orca, as_json: bool) -> int:
     kind = str(outcome.get("kind") or ("terminal" if res.get("agentTerminalHandle") else ""))
     if kind == "terminal":
         detail = gitx.clean(str(_obj(launch.get("receipt")).get("detail") or "no detail"))
-        raise G2OError(
+        raise LoopError(
             f"Orca started a terminal agent instead of a chat (handle={gitx.clean(handle)}; {detail}). "
-            "g2o wait/read/reply cannot reach it: continue in Orca or relaunch with a chat-capable --agent."
+            "orca-loop wait/read/reply cannot reach it: continue in Orca or relaunch with a chat-capable --agent."
         )
     session = str(outcome.get("sessionId") or (handle if handle.startswith("orca_session_id:") else ""))
     if not session:
-        raise G2OError(f"Orca reported no session ID. Find it with `orca worktree ps --environment {target.env}`; do not relaunch.")
+        raise LoopError(f"Orca reported no session ID. Find it with `orca worktree ps --environment {target.env}`; do not relaunch.")
     branch = str(_obj(res.get("worktree")).get("branch") or "").removeprefix("refs/heads/")
     request = find_key(launch.get("receipt") or res, "requestId")
     if as_json:
@@ -317,7 +317,7 @@ def read(target: Orca, args) -> int:
     read_args = ("agent", "read", "--environment", target.env, f"--id={session}", "--limit", str(limit))
     code, result, err = call(target.exe, *read_args)
     if code != 0:
-        raise G2OError(f"orca agent read failed: {error_text(result, err)}")
+        raise LoopError(f"orca agent read failed: {error_text(result, err)}")
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
@@ -360,7 +360,7 @@ def send(target: Orca, session: str, text: str) -> str:
     if code != 0:
         detail = error_text(result, err)
         hint = " Terminal agents refuse `agent send`; message them in Orca." if "terminal" in detail.lower() else ""
-        raise G2OError(f"orca agent send failed: {detail}.{hint}")
+        raise LoopError(f"orca agent send failed: {detail}.{hint}")
     return find_key(result, "requestId")
 
 
@@ -369,7 +369,7 @@ def worktrees(conf, cli_env: str) -> str:
     try:
         target = connect(conf, cli_env)
         proc = _run([target.exe, "worktree", "ps", "--environment", target.env, "--limit", "15"])
-    except G2OError as exc:
+    except LoopError as exc:
         return f"[QUERY FAILED] {exc}"
     output = gitx.clean(gitx.text(proc.stdout or proc.stderr).strip())
     if proc.returncode != 0:
@@ -383,7 +383,7 @@ def doctor_checks(conf, args, slug: str) -> list[tuple[str, str, str]]:
         return [("orca", "fail", "Orca CLI not found; install and sign in to Orca, or set ORCA_EXE")]
     try:
         target = connect(conf, args.orca_env, args.orca_repo, slug)
-    except G2OError as exc:
+    except LoopError as exc:
         return [("orca", "fail", f"{exe}: {exc}")]
     detail = f"{exe}; env={target.env} ({target.env_source}); repo={target.repo} ({target.repo_source})"
     return [("orca", "ok", detail)]

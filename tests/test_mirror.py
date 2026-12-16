@@ -21,7 +21,7 @@ class MirrorCase(RepoCase):
         self.public = [".gitignore", "app.py", "docs/guide.md", "src/lib.py"]
 
     def state(self) -> dict:
-        return json.loads((self.repo / ".git" / "g2o-mirror.json").read_text(encoding="utf-8"))
+        return json.loads((self.repo / ".git" / "orca-loop-mirror.json").read_text(encoding="utf-8"))
 
     def tip(self) -> str:
         return git(self.github, "rev-parse", "-q", "--verify", "refs/heads/main") if git(self.github, "branch", "--list", "main") else ""
@@ -41,7 +41,7 @@ class PushTest(MirrorCase):
         self.assertEqual(git(self.github, "rev-list", "--parents", "-n1", tip), tip)
         self.assertEqual(git(self.github, "ls-tree", "-r", "--name-only", tip).splitlines(), self.public)
         self.assertEqual(git(self.github, "log", "-1", "--format=%an <%ae>|%s", tip),
-                         "gemini2orca mirror <mirror@gemini2orca.invalid>|Sync from the internal repository")
+                         "orca-loop mirror <mirror@orca-loop.invalid>|Sync from the internal repository")
         self.assertEqual(self.gitleaks.scanned[-1], sorted(self.public))
         self.assertEqual(self.state(), {"anchor": tip, "base_branch": "main", "remote": "github"})
         self.assertIn("mode=dual_remote (mirror state)", self.ok("doctor"))
@@ -50,7 +50,7 @@ class PushTest(MirrorCase):
         self.remote_commit(self.origin, "main", {})
         git(self.repo, "push", "-q", str(self.github), "main")
         self.fails("will not guess", "mirror", "push", "--execute")
-        self.assertFalse((self.repo / ".git" / "g2o-mirror.json").exists())
+        self.assertFalse((self.repo / ".git" / "orca-loop-mirror.json").exists())
 
     def test_secrets_links_and_ambiguous_push_urls_are_refused(self) -> None:
         self.commit({"src/conf.py": f"TOKEN = '{CANARY}'\n"})
@@ -79,7 +79,7 @@ class PushTest(MirrorCase):
         self.commit({"src/lib.py": "VALUE = 3\n"})
         self.fails("SECURITY ABORT (mirror commit message)", "mirror", "push", "--message", "see 10.0.0.8")
         self.remote_commit(self.github, "main", {"README.md": "external edit\n"})
-        self.fails("g2o never overwrites remote commits", "mirror", "push", "--execute")
+        self.fails("orca-loop never overwrites remote commits", "mirror", "push", "--execute")
         self.assertEqual(self.state()["anchor"], second)
 
 
@@ -105,7 +105,7 @@ class PullTest(MirrorCase):
         self.assertIn(f"anchor advanced to {tip}", self.ok("mirror", "mark-synced"))
         self.assertEqual(self.state(), {"anchor": tip, "base_branch": "main", "remote": "github"})
         self.assertIn(f"1 commit(s) ahead (tip {newer})", self.ok("mirror", "status"))
-        self.fails("g2o never overwrites remote commits", "mirror", "push", "--execute")
+        self.fails("orca-loop never overwrites remote commits", "mirror", "push", "--execute")
 
     def test_abort_restores_and_protects_user_edits(self) -> None:
         anchor, _tip = self.pull_remote_work()

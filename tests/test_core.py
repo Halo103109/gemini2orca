@@ -16,7 +16,7 @@ from support import SCRIPTS, RepoCase, git, write
 import cfg
 import gitx
 
-CORE = ("g2o", "gitx", "cfg", "scan", "orca", "preview", "land")
+CORE = ("orca_loop", "gitx", "cfg", "scan", "orca", "preview", "land")
 
 
 def no_cli(**values) -> argparse.Namespace:
@@ -46,10 +46,10 @@ class GitxTest(RepoCase):
     def test_lock_is_exclusive_and_reports_its_owner(self) -> None:
         repo = gitx.open_repo(str(self.repo))
         with gitx.lock(repo, "preview"):
-            with self.assertRaisesRegex(gitx.G2OError, r"g2o\.lock .*'preview'.*delete the file"):
+            with self.assertRaisesRegex(gitx.LoopError, r"orca-loop\.lock .*'preview'.*delete the file"):
                 with gitx.lock(repo, "land"):
                     pass
-        self.assertFalse((repo.common_dir / "g2o.lock").exists())
+        self.assertFalse((repo.common_dir / "orca-loop.lock").exists())
 
     def test_validators_and_url_masking(self) -> None:
         self.assertEqual(gitx.full_sha("A" * 40, "sha"), "a" * 40)
@@ -78,7 +78,7 @@ class ConfigTest(RepoCase):
         return cfg.load(gitx.open_repo(str(self.repo)))
 
     def test_explicit_global_config_must_exist(self) -> None:
-        with mock.patch.dict(os.environ, {"GEMINI2ORCA_CONFIG": str(self.tmp / "missing.json")}):
+        with mock.patch.dict(os.environ, {"ORCA_LOOP_CONFIG": str(self.tmp / "missing.json")}):
             with self.assertRaisesRegex(gitx.ConfigError, "does not exist"):
                 self.load()
 
@@ -100,7 +100,7 @@ class ConfigTest(RepoCase):
     def test_verify_hints_merge_project_over_global_and_fail_closed(self) -> None:
         write(self.tmp / "global.json", json.dumps({"verify": {"offline_cmd": "make test", "backend_url": "http://localhost:8000"}}))
         self.project_config(verify={"offline_cmd": "pytest -q", "frontend_url": "http://localhost:5173"})
-        with mock.patch.dict(os.environ, {"GEMINI2ORCA_CONFIG": str(self.tmp / "global.json")}):
+        with mock.patch.dict(os.environ, {"ORCA_LOOP_CONFIG": str(self.tmp / "global.json")}):
             conf = self.load()
         self.assertEqual(conf.verify, {"offline_cmd": "pytest -q", "backend_url": "http://localhost:8000",
                                        "frontend_url": "http://localhost:5173"})
@@ -113,11 +113,11 @@ class ConfigTest(RepoCase):
 
     def test_legacy_keys_are_reported_by_name_only(self) -> None:
         self.project_config(enable_gitleaks=False, label="super-secret-label", agent="codex")
-        write(cfg.legacy_global_path(), json.dumps({"allow_redact_paths": ["x"]}))
+        write(cfg.legacy_global_paths()[0], json.dumps({"allow_redact_paths": ["x"]}))
         conf = self.load()
         self.assertEqual(conf.legacy_keys, ["project config: enable_gitleaks", "project config: label"])
         self.assertEqual(conf.get("agent"), "codex")
-        rc, output = self.g2o("doctor", "--strict")
+        rc, output = self.cli("doctor", "--strict")
         self.assertEqual(rc, 1, output)
         self.assertIn("project config: enable_gitleaks is a v1 setting", output)
         self.assertIn("unmigrated security keys: allow_redact_paths", output)
@@ -131,7 +131,7 @@ class ConfigTest(RepoCase):
         targets = cfg.resolve(repo, self.load(), no_cli())
         self.assertEqual((targets.base_branch, targets.sources["base_branch"]), ("develop", "origin/HEAD"))
         write(self.tmp / "global.json", json.dumps({"base_branch": "release"}))
-        with mock.patch.dict(os.environ, {"GEMINI2ORCA_CONFIG": str(self.tmp / "global.json")}):
+        with mock.patch.dict(os.environ, {"ORCA_LOOP_CONFIG": str(self.tmp / "global.json")}):
             self.assertEqual(cfg.resolve(repo, self.load(), no_cli()).base_branch, "release")
             self.project_config(base_branch="staging")
             self.assertEqual(cfg.resolve(repo, self.load(), no_cli()).sources["base_branch"], "project config")
@@ -149,11 +149,11 @@ class ConfigTest(RepoCase):
 
     def test_v1_in_flight_state_blocks_write_commands_and_fails_strict_doctor(self) -> None:
         write(self.repo / ".git" / "gemini2orca-pull.json", "{}")
-        self.fails("v1 transaction is still in flight", "pull", "--apply", "--expect-sha", self.head())
-        rc, output = self.g2o("doctor", "--strict", "--json")
+        self.fails("legacy transaction is still in flight", "pull", "--apply", "--expect-sha", self.head())
+        rc, output = self.cli("doctor", "--strict", "--json")
         report = json.loads(output)
         self.assertEqual((rc, report["ready"]), (1, False))
-        self.assertIn("v1 state", [c["check"] for c in report["checks"] if c["level"] == "fail"])
+        self.assertIn("legacy state", [c["check"] for c in report["checks"] if c["level"] == "fail"])
 
 
 class DoctorTest(RepoCase):
@@ -162,16 +162,16 @@ class DoctorTest(RepoCase):
             report = json.loads(self.ok("doctor", "--strict", "--json"))
             self.assertTrue(report["ready"], report)
             self.gitleaks.version = "8.18.4"
-            self.assertEqual(self.g2o("doctor", "--strict")[0], 1)
+            self.assertEqual(self.cli("doctor", "--strict")[0], 1)
             self.gitleaks.version = ""
-            rc, output = self.g2o("doctor", "--strict")
+            rc, output = self.cli("doctor", "--strict")
         self.assertEqual(rc, 1)
         self.assertIn("[FAIL] gitleaks: not installed; install:", output)
         self.assertIn("orca: orca; env=devbox (sole paired environment); repo=id:r1", output)
 
     def test_non_isolated_python_fails_strict_only(self) -> None:
         with mock.patch("sys.flags", mock.Mock(isolated=0)):
-            self.assertEqual(self.g2o("doctor")[0], 0)
+            self.assertEqual(self.cli("doctor")[0], 0)
             self.fails("not started with -I", "doctor", "--strict")
 
     def test_doctor_secret_scan_disabled_and_warning_silence(self) -> None:
@@ -188,11 +188,11 @@ class DoctorTest(RepoCase):
 
 class CliIsolationTest(RepoCase):
     def test_runs_under_isolated_mode_and_core_never_imports_mirror(self) -> None:
-        argv = [sys.executable, "-I", "-B", str(SCRIPTS / "g2o.py"), "doctor", "--repo-path", str(self.repo)]
+        argv = [sys.executable, "-I", "-B", str(SCRIPTS / "orca_loop.py"), "doctor", "--repo-path", str(self.repo)]
         proc = subprocess.run(argv, capture_output=True, text=True, env={**os.environ, "ORCA_EXE": str(self.tmp / "no-orca")})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("[OK  ] python:", proc.stdout)
-        probe = f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import g2o; print('mirror' in sys.modules)"
+        probe = f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import orca_loop; print('mirror' in sys.modules)"
         self.assertEqual(subprocess.run([sys.executable, "-I", "-B", "-c", probe], capture_output=True, text=True).stdout.strip(), "False")
         for name in CORE:
             tree = ast.parse((SCRIPTS / f"{name}.py").read_text(encoding="utf-8"))

@@ -24,7 +24,7 @@ class FlowCase(RepoCase):
         return self.ok("preview", "--branch", "feat-x", "--apply", "--expect-base", self.base, "--expect-sha", self.feat)
 
     def state(self) -> dict:
-        return json.loads((self.repo / ".git" / "g2o-preview.json").read_text(encoding="utf-8"))
+        return json.loads((self.repo / ".git" / "orca-loop-preview.json").read_text(encoding="utf-8"))
 
     def assert_clean_at(self, sha: str) -> None:
         self.assertEqual(self.head(), sha)
@@ -60,7 +60,7 @@ class ReviewTest(FlowCase):
             self.assertIn(f"[{flag}]", output)
             sha = git(self.origin, "rev-parse", branch)
             self.fails("never applies", "preview", "--branch", branch, "--apply", "--expect-base", self.base, "--expect-sha", sha)
-        self.assertFalse((self.repo / ".git" / "g2o-preview.json").exists())
+        self.assertFalse((self.repo / ".git" / "orca-loop-preview.json").exists())
 
 
 class PreviewDiscardTest(FlowCase):
@@ -104,7 +104,7 @@ class PreviewDiscardTest(FlowCase):
         self.assertEqual((self.repo / "app.py").read_text(), "print('my fix')\n")
         output = self.ok("discard", "--force")
         backup = re.search(r"copied to (.+)", output).group(1).strip()
-        self.assertEqual((self.repo / ".git" / "g2o-backup").resolve(), type(self.repo)(backup).parent.resolve())
+        self.assertEqual((self.repo / ".git" / "orca-loop-backup").resolve(), type(self.repo)(backup).parent.resolve())
         self.assertEqual((type(self.repo)(backup) / "app.py").read_text(), "print('my fix')\n")
         self.assert_clean_at(self.base)
 
@@ -131,7 +131,7 @@ class LandTest(FlowCase):
         self.assertEqual(git(self.origin, "rev-parse", "main"), self.feat)
         self.assertEqual(git(self.origin, "branch", "--list", "feat-x"), "")
         self.assert_clean_at(self.feat)
-        self.assertFalse((self.repo / ".git" / "g2o-preview.json").exists())
+        self.assertFalse((self.repo / ".git" / "orca-loop-preview.json").exists())
         text = next(a for a in self.orca.find("agent", "send")[0] if a.startswith("--text="))
         self.assertIn(f"Verified commit {self.feat} landed on main; you may close this session.", text)
         self.assertIn("42 tests pass", text)
@@ -148,7 +148,7 @@ class LandTest(FlowCase):
         write(self.repo / "app.py", "print('v2')\n")
         self.remote_commit(self.origin, "main", {"other.txt": "moved\n"})
         self.fails("is no longer", "land", "--from-preview", "--message-file", str(self.evidence))
-        self.assertTrue((self.repo / ".git" / "g2o-preview.json").exists())
+        self.assertTrue((self.repo / ".git" / "orca-loop-preview.json").exists())
 
     def test_rejected_push_prints_pr_hint_and_keeps_state_consistent(self) -> None:
         self.apply()
@@ -158,7 +158,7 @@ class LandTest(FlowCase):
         self.assertIn(f"gh pr create --head feat-x --base main --title \"Land feat-x ({self.feat[:12]})\"", output)
         self.assertEqual(git(self.origin, "rev-parse", "main"), self.base)
         self.assert_clean_at(self.base)
-        self.assertFalse((self.repo / ".git" / "g2o-preview.json").exists())
+        self.assertFalse((self.repo / ".git" / "orca-loop-preview.json").exists())
 
 
 class PullTest(FlowCase):
@@ -172,7 +172,7 @@ class PullTest(FlowCase):
         write(self.repo / "server.py", "mine\n")
         self.fails("collide with local", "pull", "--apply", "--expect-sha", tip)
         (self.repo / "server.py").unlink()
-        marker = write(self.repo / ".git" / "g2o-preview.json", "{}")
+        marker = write(self.repo / ".git" / "orca-loop-preview.json", "{}")
         self.fails("A preview is active", "pull", "--apply", "--expect-sha", tip)
         marker.unlink()
         self.assertIn(f"Fast-forwarded to {tip}", self.ok("pull", "--apply", "--expect-sha", tip))
@@ -182,4 +182,4 @@ class PullTest(FlowCase):
     def test_dual_remote_mode_directs_to_mirror_pull(self) -> None:
         self.project_config(mode="dual_remote")
         self.fails("use ", "pull", "--apply", "--expect-sha", self.base)
-        self.assertIn("mirror pull --expect-sha", self.g2o("pull", "--apply", "--expect-sha", self.base)[1])
+        self.assertIn("mirror pull --expect-sha", self.cli("pull", "--apply", "--expect-sha", self.base)[1])

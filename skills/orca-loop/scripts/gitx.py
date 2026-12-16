@@ -1,7 +1,7 @@
 """Isolated Git and process plumbing, state files, the repository lock and small validators.
 
 Every Git call runs without repository hooks, fsmonitor, replace objects, terminal prompts or inherited GIT_*
-redirections, so a target repository can neither run code through g2o nor point it at another object store.
+redirections, so a target repository can neither run code through orca-loop nor point it at another object store.
 """
 
 from __future__ import annotations
@@ -24,19 +24,19 @@ from pathlib import Path
 from typing import Iterator
 
 
-class G2OError(Exception):
-    """A clean, user-facing failure: g2o prints it and exits 1 without a traceback."""
+class LoopError(Exception):
+    """A clean, user-facing failure: orca-loop prints it and exits 1 without a traceback."""
 
 
-class ConfigError(G2OError):
+class ConfigError(LoopError):
     """Invalid configuration or arguments (fail-closed)."""
 
 
-class SecurityError(G2OError):
+class SecurityError(LoopError):
     """Outbound content or a change set failed a safety check."""
 
 
-class GitError(G2OError):
+class GitError(LoopError):
     """A Git command failed or the repository is not in the expected state."""
 
 
@@ -64,9 +64,9 @@ def run(argv: list[str], *, cwd: str | Path | None = None, data: bytes | None = 
     try:
         return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, timeout=timeout, shell=False, **stdin)
     except OSError as exc:
-        raise G2OError(f"Cannot run {argv[0]}: {exc.strerror or exc}") from None
+        raise LoopError(f"Cannot run {argv[0]}: {exc.strerror or exc}") from None
     except subprocess.TimeoutExpired:
-        raise G2OError(f"{Path(argv[0]).name} {argv[1] if len(argv) > 1 else ''} timed out after {timeout:.0f}s.") from None
+        raise LoopError(f"{Path(argv[0]).name} {argv[1] if len(argv) > 1 else ''} timed out after {timeout:.0f}s.") from None
 
 
 def text(data: bytes) -> str:
@@ -84,15 +84,15 @@ def mask_url(value: str) -> str:
 
 
 def command(*args: str) -> str:
-    """A copy-pasteable g2o command line run by the trusted host Python in isolated mode."""
+    """A copy-pasteable orca-loop command line run by the trusted host Python in isolated mode."""
     python = ["py", "-3", "-I", "-B"] if sys.platform == "win32" else ["python3", "-I", "-B"]
-    argv = [*python, str(Path(__file__).resolve().with_name("g2o.py")), *args]
+    argv = [*python, str(Path(__file__).resolve().with_name("orca_loop.py")), *args]
     return subprocess.list2cmdline(argv) if sys.platform == "win32" else shlex.join(argv)
 
 
 def _empty_hooks_dir() -> str:
     if not _HOOKS_DIR:
-        path = tempfile.mkdtemp(prefix="g2o_nohooks_")
+        path = tempfile.mkdtemp(prefix="orca_loop_nohooks_")
         atexit.register(shutil.rmtree, path, True)
         _HOOKS_DIR.append(path)
     return _HOOKS_DIR[0]
@@ -162,20 +162,20 @@ def check_python(root: Path) -> None:
     if found:
         raise SecurityError(
             f"Refusing to run with the repository's own Python ({found}). Use the host Python: "
-            "python3 -I -B <skill>/scripts/g2o.py (Windows: py -3 -I -B)."
+            "python3 -I -B <skill>/scripts/orca_loop.py (Windows: py -3 -I -B)."
         )
 
 
 @contextlib.contextmanager
 def lock(repo: Repo, cmd: str) -> Iterator[None]:
-    """Exclusive `<git-common-dir>/g2o.lock`; a stale lock is reported, never taken over."""
-    path = repo.common_dir / "g2o.lock"
+    """Exclusive `<git-common-dir>/orca-loop.lock`; a stale lock is reported, never taken over."""
+    path = repo.common_dir / "orca-loop.lock"
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
-        raise G2OError(
-            f"Another g2o command holds {path} ({_lock_owner(path)}). "
-            "If no g2o command is running any more, confirm that and delete the file."
+        raise LoopError(
+            f"Another orca-loop command holds {path} ({_lock_owner(path)}). "
+            "If no orca-loop command is running any more, confirm that and delete the file."
         ) from None
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump({"pid": os.getpid(), "host": socket.gethostname(), "ts": int(time.time()), "cmd": cmd}, fh)

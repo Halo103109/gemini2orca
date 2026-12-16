@@ -49,7 +49,7 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(install._is_link(dst))
         self.assertTrue((dst / "SKILL.md").is_file() and (dst / "references/verify.md").is_file())
         meta = json.loads((dst / install.MANIFEST).read_text(encoding="utf-8"))
-        self.assertEqual((meta["managed_by"], meta["version"]), ("gemini2orca", install.VERSION))
+        self.assertEqual((meta["managed_by"], meta["version"]), ("orca-loop", install.VERSION))
         self.assertIn("SKILL.md", meta["files"])
         self.assertIn("references/mirror.md", meta["files"])
         rc_chk, out_chk, _ = self._run("--host", "claude", "--check")
@@ -91,7 +91,7 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual((managed / "SKILL.md").read_text(encoding="utf-8"), "user edit")
 
     def test_auto_detection_native_antigravity_and_legacy_hint(self) -> None:
-        (self.home / ".gemini/config/plugins/gemini2orca").mkdir(parents=True)
+        (self.home / ".gemini/config/plugins/orca-loop").mkdir(parents=True)
         rc, out, _ = self._run("--host", "auto")
         self.assertEqual(rc, 0)
         self.assertIn("skipping duplicate", out)

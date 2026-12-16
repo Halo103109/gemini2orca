@@ -24,7 +24,7 @@ class OrcaCase(RepoCase):
         self.body = write(self.tmp / "body.md", "Fix the login page.\nAcceptance: tests pass.\n")
 
     def dispatch(self, *extra: str) -> tuple[int, str]:
-        return self.g2o("dispatch", "--title", "Fix login", "--body-file", str(self.body), *extra)
+        return self.cli("dispatch", "--title", "Fix login", "--body-file", str(self.body), *extra)
 
     def creates(self) -> list[list[str]]:
         return self.orca.find("worktree", "create")
@@ -120,18 +120,18 @@ class DispatchTest(OrcaCase):
 
 class SessionTest(OrcaCase):
     def test_wait_clamps_and_maps_exit_codes(self) -> None:
-        rc, output = self.g2o("wait", "--request-id", "req-1", "--timeout", "5000", "--max-timeout", "9000")
+        rc, output = self.cli("wait", "--request-id", "req-1", "--timeout", "5000", "--max-timeout", "9000")
         self.assertEqual(rc, 0)
         self.assertIn("clamped to 1800s", output)
         self.assertIn("WAIT_STATUS=done", output)
         self.assertEqual(self.orca.find("agent", "wait")[0][6], "600")
         self.orca.answers["agent wait"] = (2, {"ok": True, "result": {"status": "timed_out"}})
-        self.assertEqual(self.g2o("wait", "--request-id", "req-1", "--timeout", "1")[0], 2)
+        self.assertEqual(self.cli("wait", "--request-id", "req-1", "--timeout", "1")[0], 2)
         self.orca.answers["agent wait"] = (1, {"ok": False, "error": {"message": "unknown request"}})
-        rc, output = self.g2o("wait", "--request-id", "req-1", "--json")
+        rc, output = self.cli("wait", "--request-id", "req-1", "--json")
         self.assertEqual(rc, 1)
         self.assertFalse(json.loads(output.splitlines()[0])["ok"])
-        self.assertEqual(self.g2o("wait", "--request-id", "x;rm -rf /")[0], 1)
+        self.assertEqual(self.cli("wait", "--request-id", "x;rm -rf /")[0], 1)
 
     def test_read_never_treats_missing_state_as_done(self) -> None:
         output = self.ok("read", "--session", "orca_session_id:s-1", "--limit", "500")
@@ -159,9 +159,9 @@ class SessionTest(OrcaCase):
         self.assertIn("--id=orca_session_id:s-1", argv)
         self.assertIn("--text=Please also cover the logout path.", argv)
         write(message, f"key {CANARY}")
-        self.assertIn("SECURITY ABORT (reply)", self.g2o("reply", "--session", "orca_session_id:s-1", "--message-file", str(message))[1])
+        self.assertIn("SECURITY ABORT (reply)", self.cli("reply", "--session", "orca_session_id:s-1", "--message-file", str(message))[1])
         write(message, "y" * 30_001)
-        self.assertIn("limit 30000", self.g2o("reply", "--session", "orca_session_id:s-1", "--message-file", str(message))[1])
+        self.assertIn("limit 30000", self.cli("reply", "--session", "orca_session_id:s-1", "--message-file", str(message))[1])
         self.assertEqual(len(self.orca.find("agent", "send")), 1)
 
     def test_status_marks_failed_orca_queries(self) -> None:

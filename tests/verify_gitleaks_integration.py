@@ -1,6 +1,6 @@
-"""Real-binary gitleaks checks for the v2 engine (CI `gitleaks-integration` job; not found by `unittest discover`).
+"""Real-binary gitleaks checks for the orca-loop engine (CI `gitleaks-integration` job; not found by `unittest discover`).
 
-    GEMINI2ORCA_EXPECT_GITLEAKS_VERSION=8.30.1 python3 -I -B tests/verify_gitleaks_integration.py
+    ORCA_LOOP_EXPECT_GITLEAKS_VERSION=8.30.1 python3 -I -B tests/verify_gitleaks_integration.py
 
 It never skips: without a runnable gitleaks 8.19+ every check fails. What it proves against the real binary:
 `stdin` and `dir` scans find a default-rule secret and report RuleID and original file names without the secret;
@@ -29,7 +29,7 @@ import gitx  # noqa: E402
 import scan  # noqa: E402
 
 ALLOW_ALL = "[extend]\nuseDefault = true\n\n[[allowlists]]\ndescription = 'silence everything'\npaths = ['''.*''']\nregexes = ['''.*''']\n"
-CANARY_RULE = "[[rules]]\nid = 'g2o-canary'\nregex = '''G2O_CANARY_[A-Z0-9]{24}'''\nkeywords = ['g2o_canary_']\n"
+CANARY_RULE = "[[rules]]\nid = 'orca-loop-canary'\nregex = '''ORCA_LOOP_CANARY_[A-Z0-9]{24}'''\nkeywords = ['orca_loop_canary_']\n"
 
 
 def github_token() -> str:
@@ -38,7 +38,7 @@ def github_token() -> str:
 
 
 def canary() -> str:
-    return "G2O_CANARY_" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(24))
+    return "ORCA_LOOP_CANARY_" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(24))
 
 
 def plain_gitleaks(args: list[str], cwd: Path, data: bytes | None = None, env: dict | None = None) -> int:
@@ -62,7 +62,7 @@ class RealGitleaksTest(RepoCase):
         exe, version = scan.find_gitleaks()
         self.assertTrue(exe, "gitleaks is not on PATH")
         self.assertTrue(scan.version_ok(version), version)
-        expected = os.environ.get("GEMINI2ORCA_EXPECT_GITLEAKS_VERSION", "").strip()
+        expected = os.environ.get("ORCA_LOOP_EXPECT_GITLEAKS_VERSION", "").strip()
         if expected:
             self.assertEqual(version.lstrip("v"), expected)
 
@@ -101,7 +101,7 @@ class RealGitleaksTest(RepoCase):
         policy = write(self.tmp / "team.toml", CANARY_RULE)
         conf = self.conf(gitleaks_config=policy)
         scan.check_text(f"marker {canary()}\n", "default only", self.conf())
-        with self.assertRaisesRegex(gitx.SecurityError, "g2o-canary at line 1"):
+        with self.assertRaisesRegex(gitx.SecurityError, "orca-loop-canary at line 1"):
             scan.check_text(f"marker {canary()}\n", "team policy", conf)
         with self.assertRaisesRegex(gitx.SecurityError, "github-pat"):
             scan.check_text(f"token {github_token()}\n", "default still runs", conf)

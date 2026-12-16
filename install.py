@@ -1,9 +1,9 @@
-"""Cross-platform multi-host installer for the gemini2orca orca-loop skill."""
+"""Cross-platform installer for the orca-loop skill."""
 from __future__ import annotations
 import argparse, hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 
-VERSION, MANIFEST = "2.1.0", ".g2o-install.json"
+VERSION, MANIFEST = "2.2.0", ".orca-loop-install.json"
 LEGACY = ("handoff-orca", "verify-live", "sync-mirror")
 SRC = Path(__file__).resolve().parent / "skills" / "orca-loop"
 HOSTS = {
@@ -31,7 +31,7 @@ def _hashes(root: Path) -> dict[str, str]:
 
 def _copy_managed(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    meta = {"managed_by": "gemini2orca", "version": VERSION, "source": str(src), "files": _hashes(dst)}
+    meta = {"managed_by": "orca-loop", "version": VERSION, "source": str(src), "files": _hashes(dst)}
     (dst / MANIFEST).write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
@@ -40,7 +40,7 @@ def _inspect(dst: Path, src: Path) -> tuple[str, list[str]]:
     if _is_link(dst): return ("linked", []) if dst.exists() and dst.resolve() == src.resolve() else ("conflict", [str(dst)])
     try: meta = json.loads((dst / MANIFEST).read_text(encoding="utf-8")) if dst.is_dir() else {}
     except (OSError, json.JSONDecodeError): meta = {}
-    if isinstance(meta, dict) and meta.get("managed_by") == "gemini2orca" and isinstance(meta.get("files"), dict):
+    if isinstance(meta, dict) and meta.get("managed_by") == "orca-loop" and isinstance(meta.get("files"), dict):
         cur, exp = _hashes(dst), meta["files"]
         diff = sorted(k for k in set(cur) | set(exp) if cur.get(k) != exp.get(k))
         return ("modified", diff) if diff else ("copied", [])
@@ -49,7 +49,7 @@ def _inspect(dst: Path, src: Path) -> tuple[str, list[str]]:
 
 def _targets(host: str, home: Path) -> tuple[list[tuple[str, Path]], bool]:
     paths = {k: home / rel for k, rel in HOSTS.items()}
-    native_ag = (home / ".gemini/config/plugins/gemini2orca").exists()
+    native_ag = (home / ".gemini/config/plugins/orca-loop").exists()
     if host != "auto":
         if host == "antigravity" and native_ag: print("[note] Native Antigravity plugin exists; installing skill as requested.")
         return (list(paths.items()) if host == "all" else [(host, paths[host])]), native_ag
@@ -97,7 +97,7 @@ def _apply(name: str, dst: Path, args: argparse.Namespace) -> bool:
 def main(argv: list[str] | None = None) -> int:
     for s in (sys.stdout, sys.stderr):
         if hasattr(s, "reconfigure"): s.reconfigure(encoding="utf-8", errors="replace")
-    ap = argparse.ArgumentParser(description="Install gemini2orca orca-loop skill for AI coding hosts.")
+    ap = argparse.ArgumentParser(description="Install the orca-loop skill for AI coding tools.")
     ap.add_argument("--host", choices=("auto", "antigravity", "codex", "claude", "cursor", "all"), default="auto")
     for f in ("--copy", "--check", "--uninstall"): ap.add_argument(f, action="store_true")
     args = ap.parse_args(argv)

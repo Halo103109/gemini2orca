@@ -9,12 +9,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import gitx
-from gitx import ConfigError, G2OError, Repo
+from gitx import ConfigError, LoopError, Repo
 
-GLOBAL_ENV = "GEMINI2ORCA_CONFIG"
-PROJECT_FILE = "gemini2orca.local.json"  # in <git-common-dir>
-PREVIEW_FILE = "g2o-preview.json"  # in <git-dir>: previews belong to one work tree
-MIRROR_FILE = "g2o-mirror.json"  # in <git-common-dir>
+GLOBAL_ENV = "ORCA_LOOP_CONFIG"
+PROJECT_FILE = "orca-loop.local.json"  # in <git-common-dir>
+PREVIEW_FILE = "orca-loop-preview.json"  # in <git-dir>: previews belong to one work tree
+MIRROR_FILE = "orca-loop-mirror.json"  # in <git-common-dir>
 MODES = ("single_github", "dual_remote")
 STRING_KEYS = frozenset({
     "remote", "base_branch", "local_branch", "mode", "orca_env", "orca_repo", "agent", "model", "effort",
@@ -75,12 +75,15 @@ def global_path() -> Path:
     explicit = os.environ.get(GLOBAL_ENV, "").strip()
     if explicit:
         return Path(os.path.expanduser(explicit))
-    return Path.home() / ".config" / "gemini2orca" / "config.local.json"
+    return Path.home() / ".config" / "orca-loop" / "config.local.json"
 
 
-def legacy_global_path() -> Path:
-    """The v1 location, no longer read: doctor only reports it with a migration hint."""
-    return Path.home() / ".gemini" / "config" / "gemini2orca.local.json"
+def legacy_global_paths() -> tuple[Path, ...]:
+    """Previous gemini2orca global config locations, no longer read: doctor reports them with a migration hint."""
+    return (
+        Path.home() / ".gemini" / "config" / "gemini2orca.local.json",
+        Path.home() / ".config" / "gemini2orca" / "config.local.json",
+    )
 
 
 def load(repo: Repo) -> Config:
@@ -190,10 +193,12 @@ def resolve(repo: Repo, conf: Config, args) -> Targets:
     return Targets(mode, remote, gitx.branch_name(base, "base branch"), gitx.branch_name(local, "local branch"), sources)
 
 
-def v1_state(repo: Repo) -> list[Path]:
-    """v1 transaction files that are still present (read-only: v2 never edits or deletes them)."""
-    paths = (repo.git_dir / "gemini2orca-preview.json", repo.common_dir / "gemini2orca-pull.json",
-             repo.common_dir / "gemini2orca.lock")
+def legacy_state(repo: Repo) -> list[Path]:
+    """Legacy gemini2orca / g2o transaction files still present (read-only: never edited automatically)."""
+    paths = (
+        repo.git_dir / "gemini2orca-preview.json", repo.common_dir / "gemini2orca-pull.json",
+        repo.common_dir / "gemini2orca.lock", repo.git_dir / "g2o-preview.json", repo.common_dir / "g2o.lock",
+    )
     return [path for path in paths if os.path.lexists(path)]
 
 
@@ -206,14 +211,14 @@ def mirror_state(repo: Repo) -> dict:
 
 
 def refuse_busy(repo: Repo) -> None:
-    """Write commands start only when no v1 transaction, preview or pending mirror pull is in flight."""
-    found = v1_state(repo)
+    """Write commands start only when no legacy transaction, preview or pending mirror pull is in flight."""
+    found = legacy_state(repo)
     if found:
-        raise G2OError(
-            f"A v1 transaction is still in flight ({', '.join(map(str, found))}). Finish or discard it with the "
-            "v1 scripts first (e.g. sync_mirror.py discard / pull --abort); g2o never edits v1 state."
+        raise LoopError(
+            f"A legacy transaction is still in flight ({', '.join(map(str, found))}). Finish or discard it first; "
+            "orca-loop never edits legacy state files."
         )
     if os.path.lexists(repo.git_dir / PREVIEW_FILE):
-        raise G2OError(f"A preview is active ({repo.git_dir / PREVIEW_FILE}). Run `land` or `discard` first.")
+        raise LoopError(f"A preview is active ({repo.git_dir / PREVIEW_FILE}). Run `land` or `discard` first.")
     if mirror_state(repo).get("pending_anchor"):
-        raise G2OError("A mirror pull is pending. Finish it with `mirror mark-synced` or undo it with `mirror abort`.")
+        raise LoopError("A mirror pull is pending. Finish it with `mirror mark-synced` or undo it with `mirror abort`.")

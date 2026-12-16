@@ -1,11 +1,11 @@
 """Optional dual-remote mirror: one sanitized branch on an external remote kept in step with an internal repository.
 
-Only `g2o.py mirror ...` imports this module; the core never does. The mirror branch has its own clean history:
+Only `orca_loop.py mirror ...` imports this module; the core never does. The mirror branch has its own clean history:
 the first push is a parentless commit of the filtered HEAD tree, each later push a child of the recorded anchor.
 Remote commits (e.g. landed Orca work) come back with `mirror pull`, are committed internally by the user and
 confirmed with `mirror mark-synced`, which advances the anchor to exactly the pulled commit.
 
-State: <git-common-dir>/g2o-mirror.json = {remote, base_branch, anchor, pending_anchor, pre_pull_head,
+State: <git-common-dir>/orca-loop-mirror.json = {remote, base_branch, anchor, pending_anchor, pre_pull_head,
 expected_tree} plus, while a pull is pending, the patch record used by `mirror abort`.
 """
 
@@ -18,12 +18,12 @@ import cfg
 import gitx
 import preview
 import scan
-from gitx import ConfigError, G2OError, SecurityError
+from gitx import ConfigError, LoopError, SecurityError
 
 DEFAULT_MESSAGE = "Sync from the internal repository"
 NEUTRAL_AUTHOR = {
-    "GIT_AUTHOR_NAME": "gemini2orca mirror", "GIT_AUTHOR_EMAIL": "mirror@gemini2orca.invalid",
-    "GIT_COMMITTER_NAME": "gemini2orca mirror", "GIT_COMMITTER_EMAIL": "mirror@gemini2orca.invalid",
+    "GIT_AUTHOR_NAME": "orca-loop mirror", "GIT_AUTHOR_EMAIL": "mirror@orca-loop.invalid",
+    "GIT_COMMITTER_NAME": "orca-loop mirror", "GIT_COMMITTER_EMAIL": "mirror@orca-loop.invalid",
 }
 KEEP_KEYS = ("remote", "base_branch", "anchor")
 
@@ -76,7 +76,7 @@ def status(repo: gitx.Repo, conf, targets, args) -> int:
             print(f"  {entry[0]} {gitx.clean(entry[3])}")
     tip = gitx.ls_remote(repo, targets.remote, targets.base_branch)
     if tip and not anchor:
-        print("[WARN] The remote branch exists but there is no anchor; g2o will not guess which commit matches.")
+        print("[WARN] The remote branch exists but there is no anchor; orca-loop will not guess which commit matches.")
     elif anchor and tip != anchor:
         if tip and gitx.fetch(repo, targets.remote, targets.base_branch) and gitx.is_ancestor(repo, anchor, tip):
             count = gitx.out(repo.root, "rev-list", "--count", f"{anchor}..{tip}")
@@ -114,13 +114,13 @@ def push(repo: gitx.Repo, conf, targets, args) -> int:
         url = _push_url(repo, targets.remote)
         tip = gitx.ls_remote(repo, url, base)
         if anchor and tip != anchor:
-            raise G2OError(
+            raise LoopError(
                 f"The mirror moved to {tip or '(deleted)'} but the anchor is {anchor}. Run `review --pull` and "
-                "`mirror pull --expect-sha <tip>` first; g2o never overwrites remote commits."
+                "`mirror pull --expect-sha <tip>` first; orca-loop never overwrites remote commits."
             )
         if tip and not anchor:
-            raise G2OError(
-                f"{targets.remote}/{base} already exists but this repository has no mirror anchor; g2o will not guess "
+            raise LoopError(
+                f"{targets.remote}/{base} already exists but this repository has no mirror anchor; orca-loop will not guess "
                 "which commit matches. Push to a new branch name, or set up the anchor by hand."
             )
         tree, entries = preview.filtered_tree(repo, conf, "HEAD")
@@ -130,7 +130,7 @@ def push(repo: gitx.Repo, conf, targets, args) -> int:
         if anchor and gitx.tree_of(repo, anchor) == tree:
             print("Nothing to push: the mirror already holds this tree.")
             return 0
-        with tempfile.TemporaryDirectory(prefix="g2o_mirror_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="orca_loop_mirror_") as tmp:
             _materialize(repo, entries, Path(tmp))
             scan.check_tree(Path(tmp), conf, "mirror push")
         message = args.message.strip() or DEFAULT_MESSAGE
@@ -150,7 +150,7 @@ def push(repo: gitx.Repo, conf, targets, args) -> int:
         lease = f"--force-with-lease=refs/heads/{base}:{anchor}"
         gitx.git(repo.root, "push", "--porcelain", lease, url, f"{commit}:refs/heads/{base}")
         if gitx.ls_remote(repo, url, base) != commit:
-            raise G2OError(f"The push reported success but {targets.remote}/{base} is not {commit}; the anchor was kept.")
+            raise LoopError(f"The push reported success but {targets.remote}/{base} is not {commit}; the anchor was kept.")
         _save(repo, {**state, "remote": targets.remote, "base_branch": base, "anchor": commit})
     print(f"[OK] {targets.remote}/{base} is now {commit} (anchor updated).")
     return 0
@@ -163,15 +163,15 @@ def pull(repo: gitx.Repo, conf, targets, args) -> int:
         state = _load(repo, targets)
         anchor = state.get("anchor", "")
         if not anchor:
-            raise G2OError("No mirror anchor yet: the first `mirror push --execute` creates it.")
+            raise LoopError("No mirror anchor yet: the first `mirror push --execute` creates it.")
         tip = gitx.fetch(repo, targets.remote, targets.base_branch)
         if tip != sha:
-            raise G2OError(f"{targets.remote}/{targets.base_branch} is {tip}, not the reviewed {sha}. Review again.")
+            raise LoopError(f"{targets.remote}/{targets.base_branch} is {tip}, not the reviewed {sha}. Review again.")
         if tip == anchor:
             print("Already in sync.")
             return 0
         if not gitx.is_ancestor(repo, anchor, tip):
-            raise G2OError(f"The mirror history no longer contains the anchor {anchor}; resolve it by hand.")
+            raise LoopError(f"The mirror history no longer contains the anchor {anchor}; resolve it by hand.")
         head = gitx.head(repo)
         record = preview.apply_patch(repo, conf, anchor, tip)
         try:
@@ -191,15 +191,15 @@ def mark_synced(repo: gitx.Repo, conf, targets, args) -> int:
         state = _load(repo, targets)
         pending = state.get("pending_anchor", "")
         if not pending:
-            raise G2OError("No pending mirror pull to confirm.")
+            raise LoopError("No pending mirror pull to confirm.")
         if gitx.out(repo.root, "status", "--porcelain", "--untracked-files=no"):
-            raise G2OError("The work tree has uncommitted changes: commit the pulled changes first.")
+            raise LoopError("The work tree has uncommitted changes: commit the pulled changes first.")
         head, before = gitx.head(repo), state["pre_pull_head"]
         if head == before or not gitx.is_ancestor(repo, before, head):
-            raise G2OError(f"HEAD has not advanced from {before}: commit the pulled changes on top of it first.")
+            raise LoopError(f"HEAD has not advanced from {before}: commit the pulled changes on top of it first.")
         tree = preview.filtered_tree(repo, conf, head)[0]
         if tree not in (state.get("expected_tree"), gitx.tree_of(repo, pending)):
-            raise G2OError("HEAD (without blocked paths) does not match what the mirror pull produced; nothing was marked.")
+            raise LoopError("HEAD (without blocked paths) does not match what the mirror pull produced; nothing was marked.")
         _save(repo, {**{k: state[k] for k in KEEP_KEYS}, "anchor": pending})
     print(f"[OK] Mirror anchor advanced to {pending}.")
     return 0
@@ -212,7 +212,7 @@ def abort(repo: gitx.Repo, conf, targets, args) -> int:
             print("No pending mirror pull.")
             return 0
         if gitx.head(repo) != state["pre_pull_head"] or gitx.current_branch(repo) != state.get("pull_branch"):
-            raise G2OError("HEAD moved since the mirror pull (committed? then use `mirror mark-synced`). Nothing was touched.")
+            raise LoopError("HEAD moved since the mirror pull (committed? then use `mirror mark-synced`). Nothing was touched.")
         preview.revert(repo, state, force=args.force, backup=args.backup, label="mirror abort")
         _save(repo, {k: state[k] for k in KEEP_KEYS})
     print(f"[OK] Mirror pull of {state['pending_anchor']} undone.")

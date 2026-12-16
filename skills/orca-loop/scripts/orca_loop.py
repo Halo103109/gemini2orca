@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""g2o: the gemini2orca v2 command line (pure Python 3.10+ standard library).
+"""orca-loop: the Orca Loop command line (pure Python 3.10+ standard library).
 
-    python3 -I -B skills/orca-loop/scripts/g2o.py <subcommand> [options]      (Windows: py -3 -I -B ...)
+    python3 -I -B skills/orca-loop/scripts/orca_loop.py <subcommand> [options]   (Windows: py -3 -I -B ...)
 
 Flow: doctor -> dispatch -> wait/read/reply -> review --branch -> preview --apply -> verify -> land (or discard)
 -> review --pull / pull. The optional `mirror` subcommands live in mirror.py, imported only when used.
@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     for flag in ("--repo-path", "--remote", "--local-branch", "--base-branch", "--orca-env", "--orca-repo"):
         common.add_argument(flag, default="")
     common.add_argument("--json", action="store_true", help="machine-readable output where supported")
-    parser = argparse.ArgumentParser(prog="g2o.py", description="Remote Orca agents, locally verified landings.")
+    parser = argparse.ArgumentParser(prog="orca_loop.py", description="Remote Orca agents, locally verified landings.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def add(name: str, text: str, into=sub) -> argparse.ArgumentParser:
@@ -119,7 +119,7 @@ def cmd_doctor(repo: gitx.Repo, args) -> int:
     if inside:
         checks.append(("repo python", "fail", f"{inside} is inside the repository; use the host Python"))
     if (repo.root / ".venv").exists():
-        checks.append(("repo .venv", "warn", "the repository has a .venv; never run g2o with it"))
+        checks.append(("repo .venv", "warn", "the repository has a .venv; never run orca-loop with it"))
     version = gitx.out(repo.root, "version")
     numbers = tuple(int(n) for n in re.findall(r"\d+", version)[:2])
     checks.append(("git", "ok" if numbers >= MIN_GIT else "fail", version))
@@ -136,20 +136,20 @@ def cmd_doctor(repo: gitx.Repo, args) -> int:
         src = targets.sources
         checks.append(("targets", "ok", f"mode={targets.mode} ({src['mode']}), remote={targets.remote} ({src['remote']}), "
                        f"base={targets.base_branch} ({src['base_branch']}), local={targets.local_branch} ({src['local_branch']})"))
-    except gitx.G2OError as exc:
+    except gitx.LoopError as exc:
         checks.append(("config", "fail", str(exc)))
-    legacy = cfg.legacy_global_path()
-    if legacy.exists():
-        try:
-            keys = sorted(set(cfg.read_json(legacy, "legacy config") or {}) & cfg.LEGACY_SECURITY_KEYS)
-        except gitx.G2OError:
-            keys = ["<unreadable>"]
-        checks.append(("legacy config", "fail" if keys else "warn",
-                       f"{legacy} is no longer read; move its settings to {cfg.global_path()}"
-                       + (f" (unmigrated security keys: {', '.join(keys)})" if keys else "")))
-    v1 = cfg.v1_state(repo)
-    if v1:
-        checks.append(("v1 state", "fail", f"v1 transaction in flight: {', '.join(map(str, v1))}"))
+    for legacy in cfg.legacy_global_paths():
+        if legacy.exists():
+            try:
+                keys = sorted(set(cfg.read_json(legacy, "legacy config") or {}) & cfg.LEGACY_SECURITY_KEYS)
+            except gitx.LoopError:
+                keys = ["<unreadable>"]
+            checks.append(("legacy config", "fail" if keys else "warn",
+                           f"{legacy} is no longer read; move its settings to {cfg.global_path()}"
+                           + (f" (unmigrated security keys: {', '.join(keys)})" if keys else "")))
+    legacy_files = cfg.legacy_state(repo)
+    if legacy_files:
+        checks.append(("legacy state", "fail", f"legacy transaction in flight: {', '.join(map(str, legacy_files))}"))
     for name, load in (("preview", preview.load_preview), ("mirror", cfg.mirror_state)):
         try:
             state = load(repo)
@@ -158,7 +158,7 @@ def cmd_doctor(repo: gitx.Repo, args) -> int:
             else:
                 detail = f"anchor={state.get('anchor') or 'none'}, pending pull={state.get('pending_anchor') or 'none'}"
             checks.append((name, "ok", detail))
-        except gitx.G2OError as exc:
+        except gitx.LoopError as exc:
             checks.append((name, "fail", str(exc)))
     if conf is not None and not conf.secret_scan:
         src = conf.sources.get("secret_scan", "config")
@@ -248,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command != "doctor":  # doctor reports a repository interpreter instead of refusing
             gitx.check_python(repo.root)
         return HANDLERS[args.command](repo, args)
-    except (gitx.G2OError, OSError) as exc:
+    except (gitx.LoopError, OSError) as exc:
         print(f"[ERROR] {gitx.clean(str(exc))}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
