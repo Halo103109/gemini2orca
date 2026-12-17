@@ -121,7 +121,7 @@ python3 -I -B ~/.orca-loop/skills/orca-loop/scripts/orca_loop.py doctor   # Wind
 
 ### 可选配置
 
-**单仓项目通常零配置就能直接用。** 只有遇到多个远程环境或 Git 远端、想固定默认 AI 代理、指定离线 `gitleaks_bin`，或关闭敏感信息过滤时，才需要新建 JSON 配置文件（只填要修改的项即可，字段名拼错或格式不对会直接报错）：
+**单仓项目通常零配置就能直接用。** 如果想固定实机测试命令和前后端地址、指定默认 AI 代理、配置离线 `gitleaks_bin`，或按项目关闭敏感信息过滤，可以新建 JSON 配置文件——**直接让 AI 帮你写好就行**（例如说「帮我把当前项目的实机测试命令和本地服务地址配进 `.git/orca-loop.local.json`」），也可以自己手动编辑（只填要改的项即可，字段拼错或格式不对会直接报错）：
 
 - **全局配置**：`~/.config/orca-loop/config.local.json`（也可用环境变量 `ORCA_LOOP_CONFIG` 指定路径）
 - **项目配置（覆盖全局）**：项目里的 `.git/orca-loop.local.json`（不会提交到 Git；多 worktree 项目可用 `git rev-parse --git-common-dir` 查实际目录）
@@ -131,13 +131,20 @@ python3 -I -B ~/.orca-loop/skills/orca-loop/scripts/orca_loop.py doctor   # Wind
   "orca_env": "my-remote-env",
   "agent": "claude",
   "secret_scan": true,
-  "warn_scan_disabled": true
+  "warn_scan_disabled": true,
+  "verify": {
+    "offline_cmd": "pytest tests/unit",
+    "live_health_cmd": "curl -sf http://127.0.0.1:8080/health",
+    "backend_url": "http://127.0.0.1:8080",
+    "frontend_url": "http://localhost:5173"
+  }
 }
 ```
 
+- **实机测试参数（`verify`，可选）**：配好后本地验收会直接按这里的单测命令、探活命令和本地服务地址执行，`doctor` 也会直接显示生效结果；不配时 AI 会自动读取项目原有的 `AGENTS.md` / `package.json` 等文件，探测不到时再向你确认。
 - **生效优先级**：`命令行参数 > 项目配置 > 全局配置 > 自动发现`。
 - **防泄密与离线选项**：`gitleaks_bin`（离线本地 `gitleaks` 路径）和 `gitleaks_config`（在默认规则之外追加的自定义规则）**只能写在全局配置里**，仓库内的 `.gitleaks.toml` / `.gitleaksignore` 不会被采用。把 `secret_scan` 设为 `false` 可跳过 `gitleaks` 与私网检查（镜像仍会自动过滤 `.env`、私钥等黑名单路径），默认会输出黄色提醒，设为 `"warn_scan_disabled": false`（或在 AI 提醒中勾选“不再提示”）即可静音。
-- **更多可选字段**：`remote`、`base_branch`、`orca_repo`、`remote_test_cmd`、`extra_redact_patterns`（额外敏感词正则）、`extra_blocked_paths`（额外敏感路径正则），以及本地验收配置 `verify`（`offline_cmd`、`live_health_cmd`、`backend_url`、`frontend_url`）。
+- **更多可选字段**：`remote`、`base_branch`、`orca_repo`、`remote_test_cmd`、`extra_redact_patterns`（额外敏感词正则）、`extra_blocked_paths`（额外敏感路径正则）。
 
 ---
 

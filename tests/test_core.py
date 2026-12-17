@@ -180,10 +180,13 @@ class DoctorTest(RepoCase):
         with mock.patch("sys.flags", mock.Mock(isolated=1)):
             out = self.ok("doctor", "--strict")
             self.assertIn("[WARN] secret_scan: disabled (project config)", out)
-            self.project_config(secret_scan=False, warn_scan_disabled=False)
+            self.assertIn("[OK  ] verify: not configured", out)
+            self.project_config(secret_scan=False, warn_scan_disabled=False,
+                                verify={"offline_cmd": "pytest -q", "backend_url": "http://u:p@127.0.0.1:8009"})
             silenced = self.ok("doctor", "--strict")
             self.assertIn("[OK  ] secret_scan: disabled (project config; reminder silenced)", silenced)
             self.assertNotIn("[WARN] secret_scan", silenced)
+            self.assertIn("[OK  ] verify: backend_url=http://***@127.0.0.1:8009, offline_cmd=pytest -q", silenced)
 
 
 class CliIsolationTest(RepoCase):

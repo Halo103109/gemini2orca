@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("dispatch", "start a remote Orca agent on a feature branch")
     p.add_argument("--title", required=True)
     p.add_argument("--body-file", required=True)
-    for flag in ("--branch", "--agent", "--model", "--effort"):
+    for flag in ("--branch", "--agent", "--model", "--effort", "--surface"):
         p.add_argument(flag, default="")
     p.add_argument("--issue", type=_positive_int, help="link an existing GitHub issue number")
     p.add_argument("--dry-run", action="store_true")
@@ -136,6 +136,9 @@ def cmd_doctor(repo: gitx.Repo, args) -> int:
         src = targets.sources
         checks.append(("targets", "ok", f"mode={targets.mode} ({src['mode']}), remote={targets.remote} ({src['remote']}), "
                        f"base={targets.base_branch} ({src['base_branch']}), local={targets.local_branch} ({src['local_branch']})"))
+        verify_detail = (", ".join(f"{k}={gitx.mask_url(v)}" for k, v in sorted(conf.verify.items()))
+                         if conf.verify else "not configured (optional; AI will detect repo docs or ask)")
+        checks.append(("verify", "ok", verify_detail))
     except gitx.LoopError as exc:
         checks.append(("config", "fail", str(exc)))
     for legacy in cfg.legacy_global_paths():
