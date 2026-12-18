@@ -78,6 +78,7 @@ class FakeOrca:
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
+        self.inputs: list[bytes | None] = []
         launch = {"outcome": {"kind": "structured", "sessionId": "orca_session_id:s-1"}, "receipt": {"requestId": "req-1"}}
         self.answers: dict[str, tuple[int, object]] = {
             "status": (0, {"ok": True, "result": {"runtime": {"reachable": True}}}),
@@ -89,12 +90,16 @@ class FakeOrca:
             "worktree create": (0, {"ok": True, "result": {"launch": launch, "worktree": {"branch": "refs/heads/feat-x"}}}),
             "agent wait": (0, {"ok": True, "result": {"status": "done"}}),
             "agent read": (0, {"ok": True, "result": {"state": "idle", "entries": [{"kind": "message", "role": "assistant", "text": "done"}]}}),
+            "agent show": (0, {"ok": True, "result": {"address": "term_resolved_1"}}),
             "agent send": (0, {"ok": True, "result": {"receipt": {"requestId": "req-2"}}}),
+            "terminal read": (0, {"ok": True, "result": {"output": "terminal transcript ok"}}),
+            "orchestration send": (0, {"ok": True, "result": {"messageId": "msg-99"}}),
             "worktree ps": (0, "feat-x  agent idle"),
         }
 
-    def __call__(self, argv: list[str], timeout: float = 180) -> subprocess.CompletedProcess:
+    def __call__(self, argv: list[str], timeout: float = 180, data: bytes | None = None) -> subprocess.CompletedProcess:
         self.calls.append(argv[1:])
+        self.inputs.append(data)
         rc, payload = self.answers["status" if argv[1] == "status" else " ".join(argv[1:3])]
         out = payload if isinstance(payload, str) else json.dumps(payload)
         return subprocess.CompletedProcess(argv, rc, out.encode(), b"")

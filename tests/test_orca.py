@@ -92,6 +92,7 @@ class DispatchTest(OrcaCase):
             with self.assertRaises(SystemExit):
                 self.dispatch("--issue", bad)
         self.assertIn("--effort needs --model", self.dispatch("--effort", "high")[1])
+        self.assertIn("--surface must be 'chat' or 'terminal'", self.dispatch("--surface", "web")[1])
         self.assertIn("Invalid --branch", self.dispatch("--branch", "bad branch")[1])
         write(self.body, "x" * 25_000)
         self.assertIn("limit 24000", self.dispatch()[1])
@@ -100,13 +101,20 @@ class DispatchTest(OrcaCase):
         self.assertEqual(self.creates(), [])
 
     def test_terminal_fallback_aborts_with_handle_and_no_outbox(self) -> None:
-        result = {"launch": {"outcome": {"kind": "terminal", "handle": "term-9"}, "receipt": {"detail": "no chat support"}}}
+        result = {"launch": {"outcome": {"kind": "terminal", "handle": "term_9"}, "receipt": {"detail": "no chat support"}}}
         self.orca.answers["worktree create"] = (0, {"ok": True, "result": result})
         rc, output = self.dispatch()
         self.assertEqual(rc, 1)
-        self.assertIn("terminal agent instead of a chat (handle=term-9; no chat support)", output)
+        self.assertIn("terminal agent instead of a chat (handle=term_9; no chat support)", output)
         self.assertNotIn("SESSION_ID=", output)
         self.assertEqual(sorted(p.name for p in (self.repo / ".git").iterdir() if "outbox" in p.name), [])
+        # Antigravity defaults to terminal surface (and --surface terminal is accepted explicitly)
+        rc2, out2 = self.dispatch("--agent", "antigravity")
+        self.assertEqual(rc2, 0, out2)
+        self.assertIn("--surface", self.creates()[-1])
+        self.assertEqual(self.creates()[-1][self.creates()[-1].index("--surface") + 1], "terminal")
+        self.assertIn("SESSION_ID=term_9", out2)
+        self.assertIn("TERMINAL_HANDLE=term_9", out2)
 
     def test_launch_failure_prints_error_and_operation_id_without_retry(self) -> None:
         failure = {"ok": False, "error": {"message": "runtime_timeout", "data": {"operationId": "op-42"}}}
@@ -172,6 +180,24 @@ class SessionTest(OrcaCase):
         self.assertIn("[QUERY FAILED] orca worktree ps exited 1", self.ok("status"))
         self.orca.answers["status"] = (1, {"ok": False})
         self.assertIn("[QUERY FAILED]", json.loads(self.ok("status", "--json"))["orca"])
+
+    def test_terminal_read_and_orchestration_reply_via_stdin(self) -> None:
+        out = self.ok("read", "--session", "term_abc")
+        self.assertIn("terminal transcript ok", out)
+        self.assertIn("STATE=unknown", out)
+        msg = write(self.tmp / "term_msg.md", "Please rebase and rerun tests.\n")
+        rep = self.ok("reply", "--session", "term_abc", "--message-file", str(msg))
+        self.assertIn("[OK] Delivered to term_abc", rep)
+        self.assertNotIn("REQUEST_ID=", rep)
+        orch = self.orca.find("orchestration", "send")[-1]
+        self.assertIn("--body-file", orch)
+        self.assertEqual(orch[orch.index("--to") + 1], "term_abc")
+        self.assertEqual(self.orca.inputs[-1], b"Please rebase and rerun tests.")
+        # Chat session that returns a terminal error falls back via `agent show` -> `orchestration send`
+        self.orca.answers["agent send"] = (1, {"ok": False, "error": {"message": "terminal agent refuses send"}})
+        rep2 = self.ok("reply", "--session", "orca_session_id:s-term", "--message-file", str(msg))
+        self.assertIn("[OK] Delivered to orca_session_id:s-term", rep2)
+        self.assertEqual(self.orca.find("orchestration", "send")[-1][self.orca.find("orchestration", "send")[-1].index("--to") + 1], "term_resolved_1")
 
 
 class FindOrcaTest(unittest.TestCase):

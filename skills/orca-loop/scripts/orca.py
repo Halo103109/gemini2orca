@@ -47,13 +47,13 @@ def find_orca() -> str:
     return found or next((str(path) for path in fallbacks if path.is_file()), "")
 
 
-def _run(argv: list[str], timeout: float = 180) -> subprocess.CompletedProcess:
-    return gitx.run(argv, timeout=timeout)
+def _run(argv: list[str], timeout: float = 180, data: bytes | None = None) -> subprocess.CompletedProcess:
+    return gitx.run(argv, data=data, timeout=timeout)
 
 
-def call(exe: str, *args: str, timeout: float = 180) -> tuple[int, dict | None, str]:
+def call(exe: str, *args: str, timeout: float = 180, data: bytes | None = None) -> tuple[int, dict | None, str]:
     """Run `orca <args> --json`: (exit code, JSON envelope or None, stderr). `ok: false` counts as exit 1."""
-    proc = _run([exe, *args, "--json"], timeout)
+    proc = _run([exe, *args, "--json"], timeout, data=data)
     try:
         envelope = json.loads(gitx.text(proc.stdout))
     except ValueError:
@@ -223,6 +223,9 @@ def dispatch(repo: gitx.Repo, conf, targets, args) -> int:
     agent = token(args.agent or conf.get("agent") or "claude", "--agent")
     model = token(args.model or conf.get("model"), "--model") if (args.model or conf.get("model")) else ""
     effort = token(args.effort or conf.get("effort"), "--effort") if (args.effort or conf.get("effort")) else ""
+    surface = token(args.surface, "--surface") if getattr(args, "surface", "") else ("terminal" if agent == "antigravity" else "chat")
+    if surface not in ("chat", "terminal"):
+        raise ConfigError(f"--surface must be 'chat' or 'terminal', got {surface!r}.")
     if effort and not model:
         raise ConfigError("--effort needs --model (Orca rejects a reasoning effort without an explicit model).")
     target = connect(conf, args.orca_env, args.orca_repo, remote_slug(repo, targets.remote))
@@ -237,14 +240,14 @@ def dispatch(repo: gitx.Repo, conf, targets, args) -> int:
     scan.check_text("\n".join((title, prompt, name)), "dispatch", conf)
     argv = [
         "worktree", "create", "--environment", target.env, "--repo", target.repo, "--base-branch", base,
-        "--name", name, "--agent", agent, "--surface", "chat", f"--prompt={prompt}", "--no-parent",
+        "--name", name, "--agent", agent, "--surface", surface, f"--prompt={prompt}", "--no-parent",
     ]
     for flag, value in (("--branch", branch), ("--issue", str(args.issue or "")), ("--model", model), ("--effort", effort)):
         if value:
             argv += [flag, value]
     if args.dry_run:
         print(f"[DRY-RUN] Would create worktree '{name}' on '{target.env}' ({target.repo}, base {base}) with agent "
-              f"'{agent}' (chat); prompt {len(prompt)} chars, scan passed. Nothing was created.")
+              f"'{agent}' ({surface}); prompt {len(prompt)} chars, scan passed. Nothing was created.")
         return 0
     code, result, err = call(target.exe, *argv, timeout=600)
     if code != 0:
@@ -253,30 +256,32 @@ def dispatch(repo: gitx.Repo, conf, targets, args) -> int:
                 f"the identical orca command with `--retry-launch {operation}`." if operation else
                 f" Check `orca worktree ps --environment {target.env}` before anything else.")
         raise LoopError(f"orca worktree create failed: {error_text(result, err)}. Do NOT relaunch blindly.{hint}")
-    return _report_launch(result, target, args.json)
+    return _report_launch(result, target, args.json, surface)
 
 
-def _report_launch(result: dict | None, target: Orca, as_json: bool) -> int:
+def _report_launch(result: dict | None, target: Orca, as_json: bool, surface: str = "chat") -> int:
     res = _obj(_obj(result).get("result"))
     launch = _obj(res.get("launch"))
     outcome = _obj(launch.get("outcome"))
     handle = str(outcome.get("handle") or res.get("agentTerminalHandle") or "")
     kind = str(outcome.get("kind") or ("terminal" if res.get("agentTerminalHandle") else ""))
-    if kind == "terminal":
+    if kind == "terminal" and surface != "terminal":
         detail = gitx.clean(str(_obj(launch.get("receipt")).get("detail") or "no detail"))
         raise LoopError(
             f"Orca started a terminal agent instead of a chat (handle={gitx.clean(handle)}; {detail}). "
-            "orca-loop wait/read/reply cannot reach it: continue in Orca or relaunch with a chat-capable --agent."
+            "Pass --surface terminal or relaunch with a chat-capable --agent."
         )
-    session = str(outcome.get("sessionId") or (handle if handle.startswith("orca_session_id:") else ""))
+    session = str(outcome.get("sessionId") or (handle if (handle.startswith("orca_session_id:") or kind == "terminal") else ""))
     if not session:
         raise LoopError(f"Orca reported no session ID. Find it with `orca worktree ps --environment {target.env}`; do not relaunch.")
     branch = str(_obj(res.get("worktree")).get("branch") or "").removeprefix("refs/heads/")
     request = find_key(launch.get("receipt") or res, "requestId")
     if as_json:
-        print(json.dumps({"session_id": session, "branch": branch, "request_id": request}))
+        print(json.dumps({"session_id": session, "terminal_handle": handle if kind == "terminal" else "", "surface": kind or surface, "branch": branch, "request_id": request}))
         return 0
     print(f"SESSION_ID={gitx.clean(session)}")
+    if kind == "terminal" and handle:
+        print(f"TERMINAL_HANDLE={gitx.clean(handle)}")
     print(f"BRANCH={gitx.clean(branch) or '<not reported: check status>'}")
     if request:
         print(f"REQUEST_ID={gitx.clean(request)}")
@@ -313,6 +318,22 @@ def wait(target: Orca, args) -> int:
 
 def read(target: Orca, args) -> int:
     session = token(args.session, "--session")
+    if session.startswith("term_"):
+        code, result, err = call(target.exe, "terminal", "read", "--environment", target.env, "--terminal", session)
+        if code != 0:
+            raise LoopError(f"orca terminal read failed: {error_text(result, err)}")
+        if args.json:
+            print(json.dumps(result, indent=2))
+            return 0
+        res = _obj(_obj(result).get("result"))
+        out = res.get("output") or res.get("content") or ""
+        if isinstance(out, list):
+            out = "\n".join(str(line) for line in out)
+        if out:
+            print(gitx.clean(str(out)))
+        print("STATE=unknown")
+        print("[NOTE] Terminal output has no turn state: verify completion from the pushed branch or `status`.")
+        return 0
     limit = max(1, min(args.limit, 100))
     read_args = ("agent", "read", "--environment", target.env, f"--id={session}", "--limit", str(limit))
     code, result, err = call(target.exe, *read_args)
@@ -351,16 +372,41 @@ def reply(conf, args) -> int:
     elif request:
         print(f"REQUEST_ID={gitx.clean(request)}")
         print(f"[NEXT] {gitx.command('wait', '--request-id', request)}")
+    else:
+        print(f"[OK] Delivered to {gitx.clean(session)} (no waitable requestId; check progress with `read` / `status`).")
     return 0
 
 
+def _send_terminal(target: Orca, recipient: str, text: str) -> str:
+    """Deliver scanned text to a terminal agent via `orca orchestration send --body-file -` (stdin avoids CLI limits)."""
+    handle = recipient
+    if not handle.startswith("term_"):
+        sc, sres, _ = call(target.exe, "agent", "show", "--environment", target.env, f"--id={recipient}")
+        if sc == 0:
+            found = find_key(sres, "address") or find_key(sres, "terminalHandle") or find_key(sres, "handle")
+            if found.startswith("term_"):
+                handle = found
+    on_args = ("--on", target.env) if target.env != "local" else ()
+    code, result, err = call(
+        target.exe, "orchestration", "send", *on_args, "--to", handle,
+        "--type", "handoff", "--subject", "orca-loop reply", "--body-file", "-",
+        data=text.encode("utf-8"),
+    )
+    if code != 0:
+        raise LoopError(f"orca orchestration send failed: {error_text(result, err)}")
+    return find_key(result, "requestId")
+
+
 def send(target: Orca, session: str, text: str) -> str:
-    """Send already-scanned text to a chat session; returns Orca's requestId ('' when none)."""
+    """Send already-scanned text to a chat or terminal session; returns Orca's request/message ID ('' when none)."""
+    if session.startswith("term_"):
+        return _send_terminal(target, session, text)
     code, result, err = call(target.exe, "agent", "send", "--environment", target.env, f"--id={session}", f"--text={text}")
     if code != 0:
         detail = error_text(result, err)
-        hint = " Terminal agents refuse `agent send`; message them in Orca." if "terminal" in detail.lower() else ""
-        raise LoopError(f"orca agent send failed: {detail}.{hint}")
+        if "terminal" in detail.lower():
+            return _send_terminal(target, session, text)
+        raise LoopError(f"orca agent send failed: {detail}")
     return find_key(result, "requestId")
 
 

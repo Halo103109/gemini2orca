@@ -64,7 +64,7 @@ description: >-
    <orca-loop> dispatch --title "<简明标题>" --body-file "<工单路径>" --dry-run
    <orca-loop> dispatch --title "<简明标题>" --body-file "<工单路径>"
    ```
-   记录输出的 `SESSION_ID=`、`BRANCH=`、`REQUEST_ID=`。启动失败时按报错提示先 `orca worktree ps` 核对，**不要盲目重新派单**；提示启动了 terminal 代理时，`wait` / `read` / `reply` 无法送达，改在 Orca 中继续或换支持 chat 的 `--agent` 重派。
+   记录输出的 `SESSION_ID=`、`BRANCH=`、`REQUEST_ID=`（terminal 代理还会输出 `TERMINAL_HANDLE=`；`--agent antigravity` 默认走 `--surface terminal`，也支持 `read` / `reply`）。启动失败时按报错提示先 `orca worktree ps` 核对，**不要盲目重新派单**。
 
 ## 阶段 2：有界等待（按工具自适应）
 
